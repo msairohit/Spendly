@@ -19,6 +19,7 @@ import { db } from "./firebase";
 import { useNavigation } from "@react-navigation/native";
 import { router } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { identifyTransactionType } from "./utils/transactionType";
 
 /**
  * MessagesInboxScreen
@@ -51,7 +52,7 @@ export default function MessagesInboxScreen() {
     const { user, loading: authLoading } = useAuth();
     const [loading, setLoading] = useState(true);
     const [smsList, setSmsList] = useState<SmsItem[]>([]);
-    const [ignored, setIgnored] = useState<Record<string, true>>({});
+    const [ignored, setIgnored] = useState<Record<string, boolean>>({});
     const [workingId, setWorkingId] = useState<string | null>(null);
     const nav: any = useNavigation(); // try react-navigation first
 
@@ -107,7 +108,7 @@ export default function MessagesInboxScreen() {
                     // Normalize and keep messages that look like they contain an amount or keywords
                     const candidates = arr
                         .map((s) => ({ _id: String(s._id || s.date || `${s.address}_${s.date}`), address: s.address, body: s.body || "", date: Number(s.date) || Date.now() }))
-                        .filter((s) => /₹|rs\.?|inr|paid|spent|debited|credited|received|order|txn|transaction|amount/i.test(s.body))
+                        .filter((s) => /₹|rs\.?|inr|paid|spent|debited|credited|received|refund|cashback|salary|deposit|withdrawn|order|txn|transaction|amount/i.test(s.body))
                         .slice(0, 150);
                     setSmsList(candidates);
                 } catch (e) {
@@ -341,8 +342,7 @@ function parseMessageToExpense(m: { text: string; receivedAt: Date }): ParsedExp
         }
     }
 
-    const isCredit = /credited|received|added|deposited|refunded/i.test(txt);
-    const type = isCredit ? "credit" : "debit";
+    const type = identifyTransactionType(txt);
 
     const description = txt.slice(0, 220).replace(/\s+/g, " ").trim();
 

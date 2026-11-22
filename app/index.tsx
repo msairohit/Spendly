@@ -11,11 +11,26 @@ import {
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "./AuthProvider";
+import SmsTransactionPopup from "./components/SmsTransactionPopup";
+import { IncomingTransaction, useSmsListener } from "./utils/useSmsListener";
 
 export default function Index() {
   const { user, loading, signOut } = useAuth();
   const [busy, setBusy] = useState(false);
   const insets = useSafeAreaInsets();
+
+  // ── SMS live listener (Android only) ──────────────────────────────────────
+  const [pendingTxn, setPendingTxn] = useState<IncomingTransaction | null>(null);
+
+  useSmsListener((txn) => {
+    // Only show popup if the user is signed in; drop duplicates
+    if (!user) return;
+    setPendingTxn((prev) => {
+      // If a popup is already visible, queue or skip (keeps UX simple)
+      if (prev !== null) return prev;
+      return txn;
+    });
+  }, user?.email);
 
   async function handleLogout() {
     try {
@@ -30,6 +45,12 @@ export default function Index() {
 
   return (
     <SafeAreaView style={styles.safe}>
+      {/* SMS transaction popup – renders above everything when a live SMS arrives */}
+      <SmsTransactionPopup
+        transaction={pendingTxn}
+        onDismiss={() => setPendingTxn(null)}
+      />
+
       {/* ensure status bar style and no overlap */}
       <StatusBar barStyle="light-content" translucent={false} />
       <View style={[styles.topBackground, { paddingTop: insets.top || 16 }]}>

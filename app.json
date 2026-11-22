@@ -22,7 +22,9 @@
       "predictiveBackGestureEnabled": false,
       "package": "com.sai_rohit.Spendly",
       "permissions": [
-        "android.permission.READ_SMS"
+        "android.permission.READ_SMS",
+        "android.permission.RECEIVE_SMS",
+        "android.permission.POST_NOTIFICATIONS"
       ]
     },
     "web": {
@@ -30,6 +32,7 @@
       "favicon": "./assets/images/favicon.png"
     },
     "plugins": [
+      "./plugins/withSmsListener",
       "expo-router",
       [
         "expo-splash-screen",
