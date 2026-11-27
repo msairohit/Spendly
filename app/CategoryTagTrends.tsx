@@ -1,23 +1,24 @@
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { useNavigation } from "@react-navigation/native";
 import { router } from "expo-router";
-import { collection, doc, onSnapshot, orderBy, query } from "firebase/firestore";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { ActivityIndicator, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useAuth } from "./AuthProvider";
 import AppHeader from "./components/AppHeader";
-import { db } from "./firebase";
+import { IconCalendar, IconChevronRight, IconRefresh, IconTag } from "./components/Icons";
+import { useExpenses } from "./ExpensesProvider";
 import { useTheme } from "./theme";
 import { formatIndianCurrency } from "./utils/format";
 
-type Expense = {
-    id: string;
-    date: Date;
-    amount: number;
-    type?: "debit" | "credit";
-    category?: string;
-    tags?: string[];
+const CATEGORY_ICONS: Record<string, string> = {
+    Food: "🍔",
+    Transport: "🚗",
+    Rent: "🏠",
+    Entertainment: "🎬",
+    Bills: "🧾",
+    Health: "💊",
+    Shopping: "🛍️",
+    Other: "📦",
 };
 
 function toLocalISO(d: Date) {
@@ -26,6 +27,7 @@ function toLocalISO(d: Date) {
     const dd = String(d.getDate()).padStart(2, "0");
     return `${yyyy}-${mm}-${dd}`;
 }
+
 function parseToLocalDate(raw?: string | null, endOfDay = false): Date | null {
     if (!raw) return null;
     const s = String(raw);
@@ -44,11 +46,10 @@ function parseToLocalDate(raw?: string | null, endOfDay = false): Date | null {
 }
 
 export default function CategoryTagTrends() {
-    const { user } = useAuth();
+    const { expenses, loading } = useExpenses();
     const nav: any = useNavigation();
     const { theme } = useTheme();
 
-    // default: current month
     const now = new Date();
     const defaultFrom = toLocalISO(new Date(now.getFullYear(), now.getMonth(), 1));
     const defaultTo = toLocalISO(new Date(now.getFullYear(), now.getMonth(), now.getDate()));
@@ -63,57 +64,8 @@ export default function CategoryTagTrends() {
     const [fromTemp, setFromTemp] = useState<Date | null>(null);
     const [toTemp, setToTemp] = useState<Date | null>(null);
 
-    const [loading, setLoading] = useState(true);
-    const [expenses, setExpenses] = useState<Expense[]>([]);
     const [activeTab, setActiveTab] = useState<"debit" | "credit">("debit");
 
-    useEffect(() => {
-        if (!user?.email) {
-            setExpenses([]);
-            setLoading(false);
-            return;
-        }
-        setLoading(true);
-        const userKey = encodeURIComponent(user.email);
-        const userDocRef = doc(db, "users", userKey);
-        const colRef = collection(userDocRef, "expenses");
-        const q = query(colRef, orderBy("createdAt", "desc"));
-        const unsub = onSnapshot(
-            q,
-            (snap) => {
-                const list: Expense[] = snap.docs.map((d) => {
-                    const data = d.data() as any;
-                    const createdAt = data.createdAt;
-                    const dateField = data.date
-                        ? typeof data.date === "string"
-                            ? new Date(data.date)
-                            : createdAt?.toDate
-                                ? createdAt.toDate()
-                                : new Date(data.date)
-                        : createdAt?.toDate
-                            ? createdAt.toDate()
-                            : new Date();
-                    return {
-                        id: d.id,
-                        date: dateField,
-                        amount: typeof data.amount === "number" ? data.amount : parseFloat(data.amount || "0"),
-                        type: data.type || "debit",
-                        category: data.category || "Uncategorized",
-                        tags: data.tags || [],
-                    } as Expense;
-                });
-                setExpenses(list);
-                setLoading(false);
-            },
-            (err) => {
-                console.warn("CategoryTagTrends snapshot error", err);
-                setLoading(false);
-            }
-        );
-        return unsub;
-    }, [user?.email]);
-
-    // filter expenses by current from/to
     const fromDate = parseToLocalDate(fromISO);
     const toDate = parseToLocalDate(toISO, true);
     const filtered = useMemo(() => {
@@ -121,7 +73,6 @@ export default function CategoryTagTrends() {
         return expenses.filter((e) => e.date >= fromDate && e.date <= toDate && (e.type || "debit") === activeTab);
     }, [expenses, fromDate, toDate, activeTab]);
 
-    // aggregate top categories
     const categories = useMemo(() => {
         const map = new Map<string, number>();
         filtered.forEach((e) => {
@@ -131,10 +82,9 @@ export default function CategoryTagTrends() {
         return Array.from(map.entries())
             .map(([k, v]) => ({ category: k, total: v }))
             .sort((a, b) => b.total - a.total)
-            .slice(0, 5);
+            .slice(0, 6);
     }, [filtered]);
 
-    // aggregate tags (sum amounts for each tag)
     const tags = useMemo(() => {
         const map = new Map<string, number>();
         filtered.forEach((e) => {
@@ -150,68 +100,80 @@ export default function CategoryTagTrends() {
 
     const totalAll = filtered.reduce((s, e) => s + e.amount, 0) || 1;
 
-    function goToExpensesRange(start: Date, end: Date, extra?: { tag?: string; category?: string }) {
-        const from = toLocalISO(start);
-        const to = toLocalISO(end);
+    function goToCategory(start: Date, end: Date, category: string) {
         try {
             if (nav && typeof nav.navigate === "function") {
-                nav.navigate("ExpensesScreen", { filters: { from, to, ...(extra?.tag ? { tag: extra.tag } : {}), ...(extra?.category ? { category: extra.category } : {}) } });
+                nav.navigate("ExpensesScreen", { filters: { from: toLocalISO(start), to: toLocalISO(end), category } });
                 return;
             }
-        } catch (e) { }
+        } catch (e) {}
         try {
-            const q = `/ExpensesScreen?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${extra?.tag ? `&tag=${encodeURIComponent(extra.tag)}` : ""}${extra?.category ? `&category=${encodeURIComponent(extra.category)}` : ""}`;
-            router.push(q);
-        } catch (e) {
-            console.warn("navigate failed", e);
-        }
+            router.push(`/ExpensesScreen?from=${encodeURIComponent(toLocalISO(start))}&to=${encodeURIComponent(toLocalISO(end))}&category=${encodeURIComponent(category)}` as any);
+        } catch (e) {}
+    }
+
+    function goToTag(start: Date, end: Date, tag: string) {
+        try {
+            if (nav && typeof nav.navigate === "function") {
+                nav.navigate("ExpensesScreen", { filters: { from: toLocalISO(start), to: toLocalISO(end), tag } });
+                return;
+            }
+        } catch (e) {}
+        try {
+            router.push(`/ExpensesScreen?from=${encodeURIComponent(toLocalISO(start))}&to=${encodeURIComponent(toLocalISO(end))}&tag=${encodeURIComponent(tag)}` as any);
+        } catch (e) {}
     }
 
     if (loading) {
         return (
-            <SafeAreaView style={[styles.safe, { backgroundColor: theme.colors.background }]}>
+            <SafeAreaView style={[styles.safe, styles.center, { backgroundColor: theme.colors.background }]}>
                 <ActivityIndicator size="large" color={theme.colors.primary} />
             </SafeAreaView>
         );
     }
 
     return (
-        <SafeAreaView style={[styles.safe, { backgroundColor: theme.colors.background }]}>
-            <AppHeader title="Insights" subtitle="Categories & Tags" />
-            <ScrollView contentContainerStyle={{ padding: 12 }}>
-                <View style={[styles.panel, { backgroundColor: theme.colors.card }]}>
-                    <Text style={[styles.label, { color: theme.colors.muted }]}>Date range</Text>
+        <SafeAreaView edges={["top"]} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
+            <AppHeader title="Insights" subtitle="Categories & Tags Breakdown" onBack={() => router.back()} />
 
-                    <View style={{ flexDirection: "row", gap: 8, marginTop: 8 }}>
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+                {/* Date range filter card */}
+                <View style={[styles.panelCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                    <Text style={[styles.cardHeading, { color: theme.colors.text }]}>Active Period</Text>
+                    <View style={styles.dateRow}>
                         <TouchableOpacity
-                            style={[styles.dateBox, { backgroundColor: theme.colors.surface }]}
+                            activeOpacity={0.8}
+                            style={[styles.dateBox, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
                             onPress={() => {
                                 setFromPickerMode("date");
                                 setShowFromPicker(true);
                             }}
                         >
-                            <Text style={{ color: theme.colors.muted }}>{fromISO}</Text>
+                            <Text style={[styles.dateLabel, { color: theme.colors.muted }]}>From</Text>
+                            <Text style={[styles.dateVal, { color: theme.colors.text }]}>{fromISO}</Text>
                         </TouchableOpacity>
 
                         <TouchableOpacity
-                            style={[styles.dateBox, { backgroundColor: theme.colors.surface }]}
+                            activeOpacity={0.8}
+                            style={[styles.dateBox, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
                             onPress={() => {
                                 setToPickerMode("date");
                                 setShowToPicker(true);
                             }}
                         >
-                            <Text style={{ color: theme.colors.muted }}>{toISO}</Text>
+                            <Text style={[styles.dateLabel, { color: theme.colors.muted }]}>To</Text>
+                            <Text style={[styles.dateVal, { color: theme.colors.text }]}>{toISO}</Text>
                         </TouchableOpacity>
 
                         <TouchableOpacity
-                            style={[styles.btn, { backgroundColor: theme.colors.primary }]}
+                            activeOpacity={0.8}
+                            style={[styles.resetBtn, { backgroundColor: theme.colors.surfaceElevated }]}
                             onPress={() => {
-                                // reset to current month
                                 setFromISO(defaultFrom);
                                 setToISO(defaultTo);
                             }}
                         >
-                            <Text style={{ color: theme.colors.card, fontWeight: "800" }}>Reset</Text>
+                            <IconRefresh size={16} color={theme.colors.primary} />
                         </TouchableOpacity>
                     </View>
 
@@ -232,7 +194,7 @@ export default function CategoryTagTrends() {
                                     setFromPickerMode("time");
                                     setTimeout(() => setShowFromPicker(true), 50);
                                 } else {
-                                    const base = fromTemp ?? new Date(sel.getFullYear(), sel.getMonth(), sel.getDate(), sel.getHours(), sel.getMinutes());
+                                    const base = fromTemp ?? new Date(sel.getFullYear(), sel.getMonth(), sel.getDate());
                                     base.setHours(sel.getHours(), sel.getMinutes(), 0, 0);
                                     setFromISO(toLocalISO(base));
                                     setShowFromPicker(false);
@@ -260,7 +222,7 @@ export default function CategoryTagTrends() {
                                     setToPickerMode("time");
                                     setTimeout(() => setShowToPicker(true), 50);
                                 } else {
-                                    const base = toTemp ?? new Date(sel.getFullYear(), sel.getMonth(), sel.getDate(), sel.getHours(), sel.getMinutes());
+                                    const base = toTemp ?? new Date(sel.getFullYear(), sel.getMonth(), sel.getDate());
                                     base.setHours(sel.getHours(), sel.getMinutes(), 59, 999);
                                     setToISO(toLocalISO(base));
                                     setShowToPicker(false);
@@ -272,47 +234,74 @@ export default function CategoryTagTrends() {
                     )}
                 </View>
 
-                {/* Tab switcher */}
-                <View style={styles.tabRow}>
+                {/* Tab switcher: Debit / Credit */}
+                <View style={[styles.tabSegment, { backgroundColor: theme.colors.surfaceElevated }]}>
                     <TouchableOpacity
-                        style={[styles.tabBtn, activeTab === "debit" && styles.tabBtnActive]}
+                        activeOpacity={0.8}
+                        style={[
+                            styles.tabBtn,
+                            activeTab === "debit" && [styles.tabBtnActive, { backgroundColor: theme.colors.rose }],
+                        ]}
                         onPress={() => setActiveTab("debit")}
                     >
-                        <Text style={[styles.tabText, activeTab === "debit" && styles.tabTextActive]}>🔴 Debits (Expenses)</Text>
+                        <Text style={[styles.tabText, { color: activeTab === "debit" ? "#FFFFFF" : theme.colors.muted }]}>
+                            🔴 Debits (Expenses)
+                        </Text>
                     </TouchableOpacity>
                     <TouchableOpacity
-                        style={[styles.tabBtn, activeTab === "credit" && styles.tabBtnActive]}
+                        activeOpacity={0.8}
+                        style={[
+                            styles.tabBtn,
+                            activeTab === "credit" && [styles.tabBtnActive, { backgroundColor: theme.colors.emerald }],
+                        ]}
                         onPress={() => setActiveTab("credit")}
                     >
-                        <Text style={[styles.tabText, activeTab === "credit" && styles.tabTextActive]}>🟢 Credits (Income)</Text>
+                        <Text style={[styles.tabText, { color: activeTab === "credit" ? "#FFFFFF" : theme.colors.muted }]}>
+                            🟢 Credits (Income)
+                        </Text>
                     </TouchableOpacity>
                 </View>
 
-                <View style={[styles.panel, { backgroundColor: theme.colors.card, marginTop: 12 }]}>
-                    <Text style={[styles.sectionTitle, { color: theme.colors.text }]}>Top 5 categories</Text>
+                {/* Top Categories */}
+                <View style={[styles.panelCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder, marginTop: 14 }]}>
+                    <View style={styles.cardHeaderRow}>
+                        <Text style={[styles.cardHeading, { color: theme.colors.text }]}>Top Categories</Text>
+                        <Text style={[styles.totalSum, { color: activeTab === "debit" ? theme.colors.rose : theme.colors.emerald }]}>
+                            Total: ₹{formatIndianCurrency(totalAll === 1 ? 0 : totalAll, 0)}
+                        </Text>
+                    </View>
+
                     {categories.length === 0 ? (
-                        <Text style={{ color: theme.colors.muted, marginTop: 8 }}>No data for selected range</Text>
+                        <Text style={[styles.emptyNotice, { color: theme.colors.muted }]}>No activity found for this period</Text>
                     ) : (
-                        categories.map((c) => {
+                        categories.map((c, idx) => {
                             const pct = Math.round((c.total / totalAll) * 100);
+                            const emoji = CATEGORY_ICONS[c.category] || "📦";
+                            const barColor = theme.colors.palette[idx % theme.colors.palette.length];
+
                             return (
                                 <TouchableOpacity
                                     key={c.category}
-                                    style={styles.row}
-                                    activeOpacity={0.85}
+                                    activeOpacity={0.8}
+                                    style={styles.categoryItem}
                                     onPress={() => {
-                                        // navigate to expenses for this category & date range
                                         const start = parseToLocalDate(fromISO) || new Date();
                                         const end = parseToLocalDate(toISO, true) || new Date();
                                         goToCategory(start, end, c.category);
                                     }}
                                 >
-                                    <View style={{ flex: 1 }}>
-                                        <Text style={[styles.itemTitle, { color: theme.colors.text }]}>{c.category}</Text>
-                                        <Text style={{ color: theme.colors.muted }}>{`₹${formatIndianCurrency(c.total, 2)} • ${pct}%`}</Text>
+                                    <View style={styles.categoryItemTop}>
+                                        <View style={styles.categoryNameWrap}>
+                                            <Text style={{ fontSize: 18, marginRight: 8 }}>{emoji}</Text>
+                                            <Text style={[styles.catName, { color: theme.colors.text }]}>{c.category}</Text>
+                                        </View>
+                                        <Text style={[styles.catTotal, { color: theme.colors.text }]}>
+                                            ₹{formatIndianCurrency(c.total, 0)}{" "}
+                                            <Text style={[styles.catPct, { color: theme.colors.muted }]}>({pct}%)</Text>
+                                        </Text>
                                     </View>
-                                    <View style={{ width: 120, height: 20, backgroundColor: theme.colors.surface, borderRadius: 8, overflow: "hidden" }}>
-                                        <View style={{ width: `${pct}%`, height: "100%", backgroundColor: theme.colors.primary }} />
+                                    <View style={[styles.progressTrack, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                        <View style={[styles.progressFill, { width: `${pct}%`, backgroundColor: barColor }]} />
                                     </View>
                                 </TouchableOpacity>
                             );
@@ -320,35 +309,38 @@ export default function CategoryTagTrends() {
                     )}
                 </View>
 
-                <View style={[styles.panel, { backgroundColor: theme.colors.card, marginTop: 12 }]}>
-                    <Text style={[styles.sectionTitle, { color: theme.colors.text }]}>Spending by tags</Text>
+                {/* Tags Section */}
+                <View style={[styles.panelCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder, marginTop: 14 }]}>
+                    <Text style={[styles.cardHeading, { color: theme.colors.text }]}>Spending by Tags</Text>
                     {tags.length === 0 ? (
-                        <Text style={{ color: theme.colors.muted, marginTop: 8 }}>No tags in selected range</Text>
+                        <Text style={[styles.emptyNotice, { color: theme.colors.muted }]}>No tags found in this date range</Text>
                     ) : (
-                        <View style={{ marginTop: 8, flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "flex-start" }}>
+                        <View style={styles.tagsGrid}>
                             {tags.map((t, idx) => {
                                 const pct = Math.round((t.total / totalAll) * 100);
-                                const color = (theme.colors.palette && theme.colors.palette[idx % theme.colors.palette.length]) || theme.colors.primary;
+                                const tagColor = theme.colors.palette[idx % theme.colors.palette.length];
                                 return (
                                     <TouchableOpacity
                                         key={t.tag}
-                                        activeOpacity={0.9}
+                                        activeOpacity={0.85}
                                         onPress={() => {
                                             const start = parseToLocalDate(fromISO) || new Date();
                                             const end = parseToLocalDate(toISO, true) || new Date();
                                             goToTag(start, end, t.tag);
                                         }}
-                                        style={[styles.tagCard, { backgroundColor: theme.colors.surface }]}
+                                        style={[styles.tagBox, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
                                     >
-                                        {/* show tag label on up to 2 lines, amount on second line; percentages removed */}
-                                        <Text style={{ color: theme.colors.text, fontWeight: "900", fontSize: 14 }} numberOfLines={2}>
-                                            {t.tag}
-                                        </Text>
-                                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
-                                            <Text style={{ color: theme.colors.muted, fontSize: 12 }}>{`₹${formatIndianCurrency(t.total, 0)}`}</Text>
+                                        <View style={styles.tagTopRow}>
+                                            <Text style={[styles.tagTitle, { color: theme.colors.text }]} numberOfLines={1}>
+                                                #{t.tag}
+                                            </Text>
+                                            <IconChevronRight size={14} color={theme.colors.muted} />
                                         </View>
-                                        <View style={{ height: 10, backgroundColor: theme.colors.background, borderRadius: 8, marginTop: 8, overflow: "hidden" }}>
-                                            <View style={{ width: `${pct}%`, height: "100%", backgroundColor: color }} />
+                                        <Text style={[styles.tagAmount, { color: tagColor }]}>
+                                            ₹{formatIndianCurrency(t.total, 0)}
+                                        </Text>
+                                        <View style={[styles.tagProgressTrack, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                            <View style={[styles.tagProgressFill, { width: `${pct}%`, backgroundColor: tagColor }]} />
                                         </View>
                                     </TouchableOpacity>
                                 );
@@ -359,45 +351,173 @@ export default function CategoryTagTrends() {
             </ScrollView>
         </SafeAreaView>
     );
-
-    function goToTag(start: Date, end: Date, tag: string) {
-        try {
-            if (nav && typeof nav.navigate === "function") {
-                nav.navigate("ExpensesScreen", { filters: { from: toLocalISO(start), to: toLocalISO(end), tag } });
-                return;
-            }
-        } catch (e) { }
-        try {
-            router.push(`/ExpensesScreen?from=${encodeURIComponent(toLocalISO(start))}&to=${encodeURIComponent(toLocalISO(end))}&tag=${encodeURIComponent(tag)}`);
-        } catch (e) { }
-    }
-
-    function goToCategory(start: Date, end: Date, category: string) {
-        try {
-            if (nav && typeof nav.navigate === "function") {
-                nav.navigate("ExpensesScreen", { filters: { from: toLocalISO(start), to: toLocalISO(end), category } });
-                return;
-            }
-        } catch (e) { }
-        try {
-            router.push(`/ExpensesScreen?from=${encodeURIComponent(toLocalISO(start))}&to=${encodeURIComponent(toLocalISO(end))}&category=${encodeURIComponent(category)}`);
-        } catch (e) { }
-    }
 }
 
 const styles = StyleSheet.create({
-    safe: { flex: 1 },
-    panel: { borderRadius: 12, padding: 12 },
-    label: { fontSize: 12, fontWeight: "700" },
-    dateBox: { padding: 10, borderRadius: 10, minWidth: 110, justifyContent: "center" },
-    btn: { paddingVertical: 10, paddingHorizontal: 12, borderRadius: 10 },
-    sectionTitle: { fontSize: 16, fontWeight: "900" },
-    row: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 10 },
-    itemTitle: { fontWeight: "800" },
-    tagCard: { padding: 12, borderRadius: 12, marginBottom: 8, width: "48%" },
-    tabRow: { flexDirection: "row", gap: 10, marginTop: 12, paddingHorizontal: 4 },
-    tabBtn: { flex: 1, paddingVertical: 12, borderRadius: 10, alignItems: "center", backgroundColor: "#fff", borderWidth: 1, borderColor: "#e5e7eb" },
-    tabBtnActive: { backgroundColor: "#0f172a", borderColor: "#0f172a" },
-    tabText: { color: "#4b5563", fontWeight: "700", fontSize: 13 },
-    tabTextActive: { color: "#fff" },
+    safe: {
+        flex: 1,
+    },
+    center: {
+        justifyContent: "center",
+        alignItems: "center",
+    },
+    scrollContent: {
+        padding: 16,
+        paddingBottom: 40,
+    },
+    panelCard: {
+        borderRadius: 18,
+        borderWidth: 1,
+        padding: 16,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.04,
+        shadowRadius: 8,
+        elevation: 2,
+    },
+    cardHeading: {
+        fontSize: 15,
+        fontWeight: "800",
+        letterSpacing: -0.2,
+        marginBottom: 10,
+    },
+    dateRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+    },
+    dateBox: {
+        flex: 1,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 12,
+        borderWidth: 1,
+    },
+    dateLabel: {
+        fontSize: 10,
+        fontWeight: "600",
+        textTransform: "uppercase",
+    },
+    dateVal: {
+        fontSize: 13,
+        fontWeight: "700",
+        marginTop: 2,
+    },
+    resetBtn: {
+        width: 40,
+        height: 40,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    tabSegment: {
+        flexDirection: "row",
+        borderRadius: 14,
+        padding: 3,
+        marginTop: 14,
+    },
+    tabBtn: {
+        flex: 1,
+        paddingVertical: 10,
+        borderRadius: 11,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    tabBtnActive: {
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.12,
+        shadowRadius: 6,
+        elevation: 3,
+    },
+    tabText: {
+        fontSize: 13,
+        fontWeight: "700",
+    },
+    cardHeaderRow: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 14,
+    },
+    totalSum: {
+        fontSize: 13,
+        fontWeight: "800",
+    },
+    emptyNotice: {
+        fontSize: 13,
+        textAlign: "center",
+        paddingVertical: 20,
+    },
+    categoryItem: {
+        marginBottom: 14,
+    },
+    categoryItemTop: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 6,
+    },
+    categoryNameWrap: {
+        flexDirection: "row",
+        alignItems: "center",
+    },
+    catName: {
+        fontSize: 14,
+        fontWeight: "700",
+    },
+    catTotal: {
+        fontSize: 13,
+        fontWeight: "800",
+    },
+    catPct: {
+        fontSize: 11,
+        fontWeight: "500",
+    },
+    progressTrack: {
+        height: 7,
+        borderRadius: 4,
+        overflow: "hidden",
+    },
+    progressFill: {
+        height: "100%",
+        borderRadius: 4,
+    },
+    tagsGrid: {
+        flexDirection: "row",
+        flexWrap: "wrap",
+        gap: 10,
+        marginTop: 6,
+    },
+    tagBox: {
+        width: "48%",
+        borderRadius: 14,
+        borderWidth: 1,
+        padding: 12,
+    },
+    tagTopRow: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 6,
+    },
+    tagTitle: {
+        fontSize: 13,
+        fontWeight: "800",
+        flex: 1,
+    },
+    tagAmount: {
+        fontSize: 15,
+        fontWeight: "800",
+        marginBottom: 8,
+    },
+    tagProgressTrack: {
+        height: 5,
+        borderRadius: 3,
+        overflow: "hidden",
+    },
+    tagProgressFill: {
+        height: "100%",
+        borderRadius: 3,
+    },
 });

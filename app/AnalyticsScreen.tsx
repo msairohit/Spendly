@@ -1,8 +1,8 @@
 import { router } from "expo-router";
-import { collection, doc, onSnapshot, orderBy, query } from "firebase/firestore";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { formatIndianCurrency } from "./utils/format";
 import {
+    ActivityIndicator,
     Alert,
     Modal,
     Platform,
@@ -15,30 +15,8 @@ import {
     View,
 } from "react-native";
 import { useAuth } from "./AuthProvider";
-import { db } from "./firebase";
-
-/**
- * AnalyticsScreen
- * - Reads expenses from users/{encodedEmail}/expenses
- * - Shows summary cards, monthly bar chart, top categories, sparkline
- * - Short timeframe toggles and CSV export
- *
- * References:
- * - auth provider: app/AuthProvider.tsx
- * - firestore: app/firebase.ts
- *
- * Route: /AnalyticsScreen (place this file in app/)
- */
-
-type Expense = {
-    id: string;
-    date: Date;
-    description: string;
-    amount: number;
-    category?: string;
-    paymentMethod?: string | null;
-    tags?: string[];
-};
+import { Expense, useExpenses } from "./ExpensesProvider";
+import { useTheme } from "./theme";
 
 const COLORS = [
     "#06b6d4",
@@ -52,68 +30,26 @@ const COLORS = [
 
 export default function AnalyticsScreen() {
     const { user, loading: authLoading } = useAuth();
-    const [loading, setLoading] = useState(true);
-    const [expenses, setExpenses] = useState<Expense[]>([]);
+    const { expenses, loading } = useExpenses();
+    const { theme } = useTheme();
     const [daysRange, setDaysRange] = useState<number>(30);
+    const [activeType, setActiveType] = useState<"debit" | "credit">("debit");
     const [csvOpen, setCsvOpen] = useState(false);
     const [csvText, setCsvText] = useState("");
 
-    useEffect(() => {
-        if (!user?.email) {
-            setExpenses([]);
-            setLoading(false);
-            return;
-        }
-        setLoading(true);
-        const userKey = encodeURIComponent(user.email);
-        const userDocRef = doc(db, "users", userKey);
-        const colRef = collection(userDocRef, "expenses");
-        const q = query(colRef, orderBy("createdAt", "desc"));
-        const unsub = onSnapshot(
-            q,
-            (snap) => {
-                const list: Expense[] = snap.docs.map((d) => {
-                    const data = d.data() as any;
-                    const createdAt = data.createdAt;
-                    const dateField = data.date
-                        ? typeof data.date === "string"
-                            ? new Date(data.date)
-                            : createdAt?.toDate
-                                ? createdAt.toDate()
-                                : new Date(data.date)
-                        : createdAt?.toDate
-                            ? createdAt.toDate()
-                            : new Date();
-                    return {
-                        id: d.id,
-                        date: dateField,
-                        description: data.description || "",
-                        amount: typeof data.amount === "number" ? data.amount : parseFloat(data.amount || "0"),
-                        category: data.category || "Uncategorized",
-                        paymentMethod: data.paymentMethod,
-                        tags: data.tags || [],
-                    } as Expense;
-                });
-                setExpenses(list);
-                setLoading(false);
-            },
-            (err) => {
-                console.warn("analytics snapshot error", err);
-                setLoading(false);
-            }
-        );
-        return unsub;
-    }, [user?.email]);
+    const typedExpenses = useMemo(() => {
+        return expenses.filter((e) => (e.type || "debit") === activeType);
+    }, [expenses, activeType]);
 
     // Derived metrics
     const now = new Date();
     const since = new Date(now.getTime() - daysRange * 24 * 3600 * 1000);
 
     const filtered = useMemo(() => {
-        return expenses.filter((e) => e.date >= since);
-    }, [expenses, since]);
+        return typedExpenses.filter((e) => e.date >= since);
+    }, [typedExpenses, since]);
 
-    const totalAllTime = useMemo(() => expenses.reduce((s, e) => s + e.amount, 0), [expenses]);
+    const totalAllTime = useMemo(() => typedExpenses.reduce((s, e) => s + e.amount, 0), [typedExpenses]);
     const totalRange = useMemo(() => filtered.reduce((s, e) => s + e.amount, 0), [filtered]);
     const avgPerDay = useMemo(() => (daysRange > 0 ? totalRange / daysRange : 0), [totalRange, daysRange]);
 
@@ -125,48 +61,52 @@ export default function AnalyticsScreen() {
             const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
             map.set(key, 0);
         }
-        expenses.forEach((e) => {
+        typedExpenses.forEach((e) => {
             const key = `${e.date.getFullYear()}-${String(e.date.getMonth() + 1).padStart(2, "0")}`;
             if (map.has(key)) map.set(key, (map.get(key) || 0) + e.amount);
         });
         return Array.from(map.entries()).map(([k, v]) => ({ label: k, value: v }));
-    }, [expenses]);
+    }, [typedExpenses]);
 
     const categoryBreakdown = useMemo(() => {
         const map = new Map<string, number>();
-        expenses.forEach((e) => {
+        typedExpenses.forEach((e) => {
             const c = e.category || "Uncategorized";
             map.set(c, (map.get(c) || 0) + e.amount);
         });
         const arr = Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
         const total = arr.reduce((s, [, v]) => s + v, 0) || 1;
         return arr.map(([k, v], i) => ({ key: k, value: v, pct: (v / total) * 100, color: COLORS[i % COLORS.length] }));
-    }, [expenses]);
+    }, [typedExpenses]);
 
     const sparkline = useMemo(() => {
         // last N days small bars
         const map = new Map<string, number>();
         for (let i = daysRange - 1; i >= 0; i--) {
             const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-            const key = d.toISOString().slice(0, 10);
-            map.set(key, 0);
+            const yyyy = d.getFullYear();
+            const mm = String(d.getMonth() + 1).padStart(2, "0");
+            const dd = String(d.getDate()).padStart(2, "0");
+            map.set(`${yyyy}-${mm}-${dd}`, 0);
         }
-        expenses.forEach((e) => {
-            const key = e.date.toISOString().slice(0, 10);
+        typedExpenses.forEach((e) => {
+            const yyyy = e.date.getFullYear();
+            const mm = String(e.date.getMonth() + 1).padStart(2, "0");
+            const dd = String(e.date.getDate()).padStart(2, "0");
+            const key = `${yyyy}-${mm}-${dd}`;
             if (map.has(key)) map.set(key, (map.get(key) || 0) + e.amount);
         });
         return Array.from(map.entries()).map(([k, v]) => ({ label: k.slice(5), value: v }));
-    }, [expenses, daysRange]);
+    }, [typedExpenses, daysRange]);
 
     function buildCSV(list: Expense[]) {
-        const header = ["date", "time", "amount", "category", "description", "tags"].join(",");
+        const header = ["date", "time", "type", "amount", "category", "description", "tags"].join(",");
         const rows = list.map((e) => {
             const date = e.date.toISOString().slice(0, 10);
             const time = e.date.toTimeString().slice(0, 5);
             const tags = (e.tags || []).join("|");
-            // escape description commas and quotes
             const desc = `"${(e.description || "").replace(/"/g, '""')}"`;
-            return [date, time, String(e.amount), e.category || "", desc, tags].join(",");
+            return [date, time, e.type || "debit", String(e.amount), e.category || "", desc, tags].join(",");
         });
         return [header, ...rows].join("\n");
     }
@@ -179,17 +119,17 @@ export default function AnalyticsScreen() {
 
     if (authLoading || loading) {
         return (
-            <SafeAreaView style={[styles.safe, styles.center]}>
-                <Text style={{ color: "#fff", fontWeight: "800" }}>Loading analytics…</Text>
+            <SafeAreaView style={[styles.safe, styles.center, { backgroundColor: theme.colors.background }]}>
+                <ActivityIndicator size="large" color={theme.colors.primary} />
             </SafeAreaView>
         );
     }
 
     if (!user) {
         return (
-            <SafeAreaView style={[styles.safe, styles.center]}>
-                <Text style={styles.emptyTitle}>Not signed in</Text>
-                <TouchableOpacity style={[styles.primaryBtn, { marginTop: 12 }]} onPress={() => router.push("/SignInScreen")}>
+            <SafeAreaView style={[styles.safe, styles.center, { backgroundColor: theme.colors.background }]}>
+                <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>Not signed in</Text>
+                <TouchableOpacity style={[styles.primaryBtn, { marginTop: 12, backgroundColor: theme.colors.primary }]} onPress={() => router.push("/SignInScreen")}>
                     <Text style={styles.primaryBtnText}>Sign in</Text>
                 </TouchableOpacity>
             </SafeAreaView>
@@ -197,27 +137,49 @@ export default function AnalyticsScreen() {
     }
 
     return (
-        <SafeAreaView style={styles.safe}>
-            <View style={styles.header}>
-                <Text style={styles.title}>Dashboard</Text>
+        <SafeAreaView style={[styles.safe, { backgroundColor: theme.colors.background }]}>
+            <View style={[styles.header, { backgroundColor: theme.colors.headerBg, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.cardBorder }]}>
+                <Text style={[styles.title, { color: theme.colors.headerText }]}>Dashboard</Text>
                 <View style={{ flexDirection: "row", gap: 8 }}>
-                    <TouchableOpacity style={styles.smallPill} onPress={() => onExportCSV()}>
-                        <Text style={styles.smallPillText}>Export CSV</Text>
+                    <TouchableOpacity style={[styles.smallPill, { backgroundColor: theme.colors.primaryGlow }]} onPress={() => onExportCSV()}>
+                        <Text style={[styles.smallPillText, { color: theme.colors.primary }]}>Export CSV</Text>
                     </TouchableOpacity>
                 </View>
             </View>
 
             <ScrollView contentContainerStyle={{ padding: 12 }}>
+                {/* Debit / Credit Toggle */}
+                <View style={{ flexDirection: "row", marginBottom: 10, gap: 8 }}>
+                    {(["debit", "credit"] as const).map((t) => {
+                        const active = activeType === t;
+                        return (
+                            <TouchableOpacity
+                                key={t}
+                                onPress={() => setActiveType(t)}
+                                style={[
+                                    styles.rangeBtn,
+                                    { backgroundColor: theme.colors.surface, borderWidth: 1, borderColor: theme.colors.cardBorder },
+                                    active && { backgroundColor: t === "credit" ? theme.colors.emerald : theme.colors.rose, borderColor: "transparent" },
+                                ]}
+                            >
+                                <Text style={[styles.rangeText, { color: active ? "#fff" : theme.colors.text }]}>
+                                    {t === "debit" ? "Expenses (Debit)" : "Income (Credit)"}
+                                </Text>
+                            </TouchableOpacity>
+                        );
+                    })}
+                </View>
+
                 {/* Summary cards */}
                 <View style={styles.row}>
-                    <View style={styles.card}>
-                        <Text style={styles.cardLabel}>Total (all time)</Text>
-                        <Text style={styles.cardValue}>₹{formatIndianCurrency(totalAllTime, 2)}</Text>
+                    <View style={[styles.card, { backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.cardBorder }]}>
+                        <Text style={[styles.cardLabel, { color: theme.colors.muted }]}>Total (all time)</Text>
+                        <Text style={[styles.cardValue, { color: theme.colors.text }]}>₹{formatIndianCurrency(totalAllTime, 2)}</Text>
                     </View>
-                    <View style={styles.card}>
-                        <Text style={styles.cardLabel}>Last {daysRange} days</Text>
-                        <Text style={styles.cardValue}>₹{formatIndianCurrency(totalRange, 2)}</Text>
-                        <Text style={styles.cardSub}>avg ₹{formatIndianCurrency(avgPerDay, 2)}/day</Text>
+                    <View style={[styles.card, { backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.cardBorder }]}>
+                        <Text style={[styles.cardLabel, { color: theme.colors.muted }]}>Last {daysRange} days</Text>
+                        <Text style={[styles.cardValue, { color: theme.colors.text }]}>₹{formatIndianCurrency(totalRange, 2)}</Text>
+                        <Text style={[styles.cardSub, { color: theme.colors.muted }]}>avg ₹{formatIndianCurrency(avgPerDay, 2)}/day</Text>
                     </View>
                 </View>
 
@@ -227,42 +189,48 @@ export default function AnalyticsScreen() {
                         <TouchableOpacity
                             key={d}
                             onPress={() => setDaysRange(d)}
-                            style={[styles.rangeBtn, daysRange === d && styles.rangeBtnActive]}
+                            style={[
+                                styles.rangeBtn,
+                                { backgroundColor: theme.colors.surface, borderWidth: 1, borderColor: theme.colors.cardBorder },
+                                daysRange === d && { backgroundColor: theme.colors.primary, borderColor: "transparent" },
+                            ]}
                         >
-                            <Text style={[styles.rangeText, daysRange === d && styles.rangeTextActive]}>{d}d</Text>
+                            <Text style={[styles.rangeText, { color: daysRange === d ? "#fff" : theme.colors.text }]}>{d}d</Text>
                         </TouchableOpacity>
                     ))}
                 </View>
 
                 {/* Sparkline */}
-                <View style={[styles.panel, { marginTop: 12 }]}>
-                    <Text style={styles.panelTitle}>Spending (last {daysRange} days)</Text>
+                <View style={[styles.panel, { marginTop: 12, backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.cardBorder }]}>
+                    <Text style={[styles.panelTitle, { color: theme.colors.text }]}>
+                        {activeType === "credit" ? "Income" : "Spending"} (last {daysRange} days)
+                    </Text>
                     <View style={styles.sparkWrap}>
                         {sparkline.length === 0 ? (
-                            <Text style={styles.emptyText}>No data</Text>
+                            <Text style={[styles.emptyText, { color: theme.colors.muted }]}>No data</Text>
                         ) : (
-                            sparkline.map((s, i) => {
+                            sparkline.map((s) => {
                                 const max = Math.max(...sparkline.map((x) => x.value), 1);
                                 const h = Math.max(6, (s.value / max) * 60);
-                                return <View key={s.label} style={{ width: 8, height: h, marginHorizontal: 3, backgroundColor: "#06b6d4", borderRadius: 4, alignSelf: "flex-end" }} />;
+                                return <View key={s.label} style={{ width: 8, height: h, marginHorizontal: 3, backgroundColor: activeType === "credit" ? theme.colors.emerald : theme.colors.primary, borderRadius: 4, alignSelf: "flex-end" }} />;
                             })
                         )}
                     </View>
                 </View>
 
                 {/* Monthly bar chart */}
-                <View style={[styles.panel, { marginTop: 12 }]}>
-                    <Text style={styles.panelTitle}>Monthly (last 12 months)</Text>
+                <View style={[styles.panel, { marginTop: 12, backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.cardBorder }]}>
+                    <Text style={[styles.panelTitle, { color: theme.colors.text }]}>Monthly (last 12 months)</Text>
                     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingVertical: 12 }}>
-                        {monthlySeries.map((m, i) => {
+                        {monthlySeries.map((m) => {
                             const max = Math.max(...monthlySeries.map((x) => x.value), 1);
                             const h = Math.max(10, (m.value / max) * 140);
                             return (
                                 <TouchableOpacity key={m.label} style={{ width: 48, alignItems: "center", marginRight: 12 }} onPress={() => { }}>
                                     <View style={{ height: 160, justifyContent: "flex-end" }}>
-                                        <View style={{ height: h, width: 28, backgroundColor: "#7c3aed", borderRadius: 6 }} />
+                                        <View style={{ height: h, width: 28, backgroundColor: theme.colors.indigo, borderRadius: 6 }} />
                                     </View>
-                                    <Text style={styles.smallLabel}>{m.label.split("-")[1]}/{m.label.split("-")[0].slice(2)}</Text>
+                                    <Text style={[styles.smallLabel, { color: theme.colors.muted }]}>{m.label.split("-")[1]}/{m.label.split("-")[0].slice(2)}</Text>
                                 </TouchableOpacity>
                             );
                         })}
@@ -270,17 +238,17 @@ export default function AnalyticsScreen() {
                 </View>
 
                 {/* Top categories */}
-                <View style={[styles.panel, { marginTop: 12 }]}>
-                    <Text style={styles.panelTitle}>Top categories</Text>
-                    {categoryBreakdown.length === 0 && <Text style={styles.emptyText}>No categories yet</Text>}
+                <View style={[styles.panel, { marginTop: 12, backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.cardBorder }]}>
+                    <Text style={[styles.panelTitle, { color: theme.colors.text }]}>Top categories</Text>
+                    {categoryBreakdown.length === 0 && <Text style={[styles.emptyText, { color: theme.colors.muted }]}>No categories yet</Text>}
                     {categoryBreakdown.map((c) => (
                         <View key={c.key} style={styles.categoryRow}>
                             <View style={[styles.legendDot, { backgroundColor: c.color }]} />
                             <View style={{ flex: 1 }}>
-                                <Text style={styles.catName}>{c.key}</Text>
-                                <Text style={styles.catSub}>₹{formatIndianCurrency(c.value, 2)} • {c.pct.toFixed(1)}%</Text>
+                                <Text style={[styles.catName, { color: theme.colors.text }]}>{c.key}</Text>
+                                <Text style={[styles.catSub, { color: theme.colors.muted }]}>₹{formatIndianCurrency(c.value, 2)} • {c.pct.toFixed(1)}%</Text>
                             </View>
-                            <View style={{ width: 120, height: 10, backgroundColor: "#eef2f7", borderRadius: 6, overflow: "hidden" }}>
+                            <View style={{ width: 120, height: 10, backgroundColor: theme.colors.surfaceElevated, borderRadius: 6, overflow: "hidden" }}>
                                 <View style={{ width: `${Math.min(100, c.pct)}%`, height: 10, backgroundColor: c.color }} />
                             </View>
                         </View>
@@ -288,11 +256,11 @@ export default function AnalyticsScreen() {
                 </View>
 
                 {/* Quick insights */}
-                <View style={[styles.panel, { marginTop: 12, marginBottom: 80 }]}>
-                    <Text style={styles.panelTitle}>Quick insights</Text>
-                    <Text style={styles.insightText}>- Most spent category: {categoryBreakdown[0]?.key || "—"}</Text>
-                    <Text style={styles.insightText}>- Average daily (range): ₹{formatIndianCurrency(avgPerDay, 2)}</Text>
-                    <TouchableOpacity style={[styles.primaryBtn, { marginTop: 12 }]} onPress={() => onExportCSV()}>
+                <View style={[styles.panel, { marginTop: 12, marginBottom: 80, backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.cardBorder }]}>
+                    <Text style={[styles.panelTitle, { color: theme.colors.text }]}>Quick insights</Text>
+                    <Text style={[styles.insightText, { color: theme.colors.textSecondary }]}>- Top category: {categoryBreakdown[0]?.key || "—"}</Text>
+                    <Text style={[styles.insightText, { color: theme.colors.textSecondary }]}>- Average daily (range): ₹{formatIndianCurrency(avgPerDay, 2)}</Text>
+                    <TouchableOpacity style={[styles.primaryBtn, { marginTop: 12, backgroundColor: theme.colors.primary }]} onPress={() => onExportCSV()}>
                         <Text style={styles.primaryBtnText}>Open CSV (copy)</Text>
                     </TouchableOpacity>
                 </View>
@@ -300,17 +268,17 @@ export default function AnalyticsScreen() {
 
             {/* CSV modal */}
             <Modal visible={csvOpen} animationType="slide">
-                <SafeAreaView style={{ flex: 1 }}>
+                <SafeAreaView style={{ flex: 1, backgroundColor: theme.colors.background }}>
                     <View style={{ padding: 12, flex: 1 }}>
-                        <Text style={{ fontWeight: "800", marginBottom: 8 }}>CSV export (copy & paste)</Text>
+                        <Text style={{ fontWeight: "800", marginBottom: 8, color: theme.colors.text }}>CSV export (copy & paste)</Text>
                         <TextInput
                             value={csvText}
                             onChangeText={setCsvText}
                             multiline
-                            style={{ flex: 1, backgroundColor: "#fff", padding: 10, borderRadius: 8 }}
+                            style={{ flex: 1, backgroundColor: theme.colors.surface, color: theme.colors.text, padding: 10, borderRadius: 8 }}
                         />
                         <View style={{ flexDirection: "row", marginTop: 12 }}>
-                            <TouchableOpacity style={[styles.primaryBtn, { flex: 1 }]} onPress={() => { setCsvOpen(false); Alert.alert("Copied", "You can now paste the CSV where needed."); }}>
+                            <TouchableOpacity style={[styles.primaryBtn, { flex: 1, backgroundColor: theme.colors.primary }]} onPress={() => { setCsvOpen(false); Alert.alert("Copied", "You can now paste the CSV where needed."); }}>
                                 <Text style={styles.primaryBtnText}>Close</Text>
                             </TouchableOpacity>
                         </View>

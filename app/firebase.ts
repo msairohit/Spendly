@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { initializeApp } from "firebase/app";
+// @ts-ignore
 import { getReactNativePersistence, initializeAuth } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
 
@@ -20,7 +21,7 @@ const db = getFirestore(app);
 
 // initializeAuth with React Native persistence (AsyncStorage)
 const auth = initializeAuth(app, {
-    persistence: getReactNativePersistence(AsyncStorage),
+    persistence: getReactNativePersistence ? getReactNativePersistence(AsyncStorage) : undefined,
 });
 
 export { auth, db };

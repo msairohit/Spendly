@@ -1,229 +1,876 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { router } from "expo-router";
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
-  ActivityIndicator,
-  Platform,
-  StatusBar,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
+    ActivityIndicator,
+    Alert,
+    ScrollView,
+    StatusBar,
+    StyleSheet,
+    Text,
+    TouchableOpacity,
+    View
 } from "react-native";
-import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "./AuthProvider";
+import {
+    IconChart,
+    IconChevronRight,
+    IconLogOut,
+    IconMessage,
+    IconMoon,
+    IconPlus,
+    IconReceipt,
+    IconSun,
+    IconTag,
+    IconWallet
+} from "./components/Icons";
 import SmsTransactionPopup from "./components/SmsTransactionPopup";
+import { useExpenses } from "./ExpensesProvider";
+import { useTheme } from "./theme";
+import { formatIndianCurrency } from "./utils/format";
 import { IncomingTransaction, useSmsListener } from "./utils/useSmsListener";
 
+const CATEGORY_ICONS: Record<string, string> = {
+    Food: "🍔",
+    Transport: "🚗",
+    Rent: "🏠",
+    Entertainment: "🎬",
+    Bills: "🧾",
+    Health: "💊",
+    Shopping: "🛍️",
+    Other: "📦",
+};
+
 export default function Index() {
-  const { user, loading, signOut } = useAuth();
-  const [busy, setBusy] = useState(false);
-  const insets = useSafeAreaInsets();
+    const { user, loading: authLoading, signOut } = useAuth();
+    const { expenses, loading: loadingExpenses } = useExpenses();
+    const { theme, mode, toggleTheme } = useTheme();
+    const [busy, setBusy] = useState(false);
+    const [monthlyLimit, setMonthlyLimit] = useState<number>(20000);
 
-  // ── SMS live listener (Android only) ──────────────────────────────────────
-  const [pendingTxn, setPendingTxn] = useState<IncomingTransaction | null>(null);
+    // SMS live listener queue (so rapid back-to-back SMS are not dropped)
+    const [pendingQueue, setPendingQueue] = useState<IncomingTransaction[]>([]);
+    const pendingTxn = pendingQueue[0] ?? null;
 
-  useSmsListener((txn) => {
-    // Only show popup if the user is signed in; drop duplicates
-    if (!user) return;
-    setPendingTxn((prev) => {
-      // If a popup is already visible, queue or skip (keeps UX simple)
-      if (prev !== null) return prev;
-      return txn;
-    });
-  }, user?.email);
+    useSmsListener((txn) => {
+        if (!user) return;
+        setPendingQueue((prev) =>
+            prev.some((item) => item.id === txn.id) ? prev : [...prev, txn]
+        );
+    }, user?.email);
 
-  async function handleLogout() {
-    try {
-      setBusy(true);
-      await signOut();
-    } catch (e: any) {
-      alert(e?.message || "Logout failed");
-    } finally {
-      setBusy(false);
+    // Load monthly limit from AsyncStorage
+    useEffect(() => {
+        (async () => {
+            try {
+                const raw = await AsyncStorage.getItem("spendly_monthly_limit_v1");
+                const v = raw ? Number(raw) : 20000;
+                if (isFinite(v) && v > 0) setMonthlyLimit(v);
+            } catch { }
+        })();
+    }, []);
+
+    // Financial calculations for current month
+    const { monthDebits, monthCredits, netMonth, recentExpenses, budgetPercent } = useMemo(() => {
+        const now = new Date();
+        const currentYear = now.getFullYear();
+        const currentMonth = now.getMonth();
+
+        let debits = 0;
+        let credits = 0;
+
+        expenses.forEach((e) => {
+            const expDate = e.date instanceof Date ? e.date : new Date(e.date);
+            if (expDate.getFullYear() === currentYear && expDate.getMonth() === currentMonth) {
+                if (e.type === "credit") {
+                    credits += e.amount;
+                } else {
+                    debits += e.amount;
+                }
+            }
+        });
+
+        const net = credits - debits;
+        const pct = monthlyLimit > 0 ? Math.min(100, Math.round((debits / monthlyLimit) * 100)) : 0;
+        const recent = expenses.slice(0, 5);
+
+        return {
+            monthDebits: debits,
+            monthCredits: credits,
+            netMonth: net,
+            recentExpenses: recent,
+            budgetPercent: pct,
+        };
+    }, [expenses, monthlyLimit]);
+
+    function confirmLogout() {
+        Alert.alert("Sign Out", "Are you sure you want to sign out of Spendly?", [
+            { text: "Cancel", style: "cancel" },
+            {
+                text: "Sign Out",
+                style: "destructive",
+                onPress: async () => {
+                    try {
+                        setBusy(true);
+                        await signOut();
+                    } catch (e: any) {
+                        alert(e?.message || "Logout failed");
+                    } finally {
+                        setBusy(false);
+                    }
+                },
+            },
+        ]);
     }
-  }
 
-  return (
-    <SafeAreaView style={styles.safe}>
-      {/* SMS transaction popup – renders above everything when a live SMS arrives */}
-      <SmsTransactionPopup
-        transaction={pendingTxn}
-        onDismiss={() => setPendingTxn(null)}
-      />
+    const monthName = new Date().toLocaleString(undefined, { month: "long" });
 
-      {/* ensure status bar style and no overlap */}
-      <StatusBar barStyle="light-content" translucent={false} />
-      <View style={[styles.topBackground, { paddingTop: insets.top || 16 }]}>
-        <View style={styles.circleA} />
-        <View style={styles.circleB} />
-      </View>
+    return (
+        <SafeAreaView style={[styles.safe, { backgroundColor: theme.colors.background }]}>
+            <StatusBar
+                barStyle={mode === "dark" ? "light-content" : "dark-content"}
+                backgroundColor={theme.colors.background}
+            />
 
-      {user && (
-        <TouchableOpacity
-          onPress={handleLogout}
-          disabled={busy}
-          style={[styles.logoutBtn, busy && { opacity: 0.7 }]}
-        >
-          <Text style={styles.logoutText}>{busy ? "Signing out..." : "Logout"}</Text>
-        </TouchableOpacity>
-      )}
+            {/* Live SMS popup */}
+            <SmsTransactionPopup
+                transaction={pendingTxn}
+                onDismiss={() => setPendingQueue((prev) => prev.slice(1))}
+            />
 
-      <View style={styles.container}>
-        <Text style={styles.logo}>💰 Spendly</Text>
-        <Text style={styles.hint}>Track your spending, stay intentional</Text>
+            {/* Top Navigation Bar */}
+            <View style={[styles.topBar, { borderBottomColor: theme.colors.cardBorder }]}>
+                <View style={styles.brandRow}>
+                    <View style={[styles.brandIconWrap, { backgroundColor: theme.colors.primaryGlow }]}>
+                        <IconWallet size={20} color={theme.colors.primary} />
+                    </View>
+                    <View>
+                        <Text style={[styles.brandName, { color: theme.colors.text }]}>Spendly</Text>
+                        <Text style={[styles.brandSub, { color: theme.colors.muted }]}>
+                            {user?.email ? user.email.split("@")[0] : "Smart Expense Tracker"}
+                        </Text>
+                    </View>
+                </View>
 
-        <View style={styles.card}>
-          {loading ? (
-            <ActivityIndicator size="large" color="#2563eb" style={{ marginTop: 20 }} />
-          ) : user ? (
-            <>
-              <Text style={styles.welcome}>Welcome back</Text>
-              <Text style={styles.email}>{user.email}</Text>
+                <View style={styles.topActions}>
+                    <TouchableOpacity
+                        onPress={toggleTheme}
+                        activeOpacity={0.7}
+                        style={[styles.iconBtn, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
+                    >
+                        {mode === "dark" ? (
+                            <IconSun size={18} color={theme.colors.warning} />
+                        ) : (
+                            <IconMoon size={18} color={theme.colors.indigo} />
+                        )}
+                    </TouchableOpacity>
 
-              <TouchableOpacity
-                style={[styles.btn, { backgroundColor: "#10b981", marginTop: 18 }]}
-                onPress={() => router.push("/AddExpenseScreen")}
-              >
-                <Text style={styles.btnText}>Add Expense</Text>
-              </TouchableOpacity>
+                    {user && (
+                        <TouchableOpacity
+                            onPress={confirmLogout}
+                            activeOpacity={0.7}
+                            disabled={busy}
+                            style={[styles.iconBtn, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
+                        >
+                            <IconLogOut size={18} color={theme.colors.danger} />
+                        </TouchableOpacity>
+                    )}
+                </View>
+            </View>
 
-              <TouchableOpacity
-                style={[styles.btn, { backgroundColor: "#6b7280" }]}
-                onPress={() => router.push("/MessagesInboxScreen")}
-              >
-                <Text style={styles.btnText}>Add expense from messages</Text>
-              </TouchableOpacity>
+            <ScrollView
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={styles.scrollContent}
+            >
+                {authLoading ? (
+                    <View style={styles.centerBox}>
+                        <ActivityIndicator size="large" color={theme.colors.primary} />
+                    </View>
+                ) : user ? (
+                    <>
+                        {/* Hero Financial Overview Card */}
+                        <View style={[styles.heroCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                            <View style={styles.heroHeader}>
+                                <View>
+                                    <Text style={[styles.heroPeriod, { color: theme.colors.muted }]}>
+                                        {monthName} Net Balance
+                                    </Text>
+                                    <Text
+                                        style={[
+                                            styles.heroBalance,
+                                            { color: netMonth >= 0 ? theme.colors.emerald : theme.colors.rose },
+                                        ]}
+                                    >
+                                        {netMonth >= 0 ? "+" : "-"}₹{formatIndianCurrency(Math.abs(netMonth), 0)}
+                                    </Text>
+                                </View>
 
-              <TouchableOpacity
-                style={[styles.btn, { backgroundColor: "#2563eb" }]}
-                onPress={() => router.push("/ExpensesScreen")}
-              >
-                <Text style={styles.btnText}>Show expenses</Text>
-              </TouchableOpacity>
+                                <View
+                                    style={[
+                                        styles.statusBadge,
+                                        {
+                                            backgroundColor:
+                                                budgetPercent > 90
+                                                    ? theme.colors.danger + "20"
+                                                    : theme.colors.emerald + "20",
+                                        },
+                                    ]}
+                                >
+                                    <Text
+                                        style={[
+                                            styles.statusBadgeText,
+                                            {
+                                                color:
+                                                    budgetPercent > 90
+                                                        ? theme.colors.danger
+                                                        : theme.colors.emerald,
+                                            },
+                                        ]}
+                                    >
+                                        {budgetPercent > 90 ? "⚠️ High Spend" : "✓ On Track"}
+                                    </Text>
+                                </View>
+                            </View>
 
-              {/* <TouchableOpacity
-                style={[styles.btn, { backgroundColor: "#f59e0b" }]}
-                onPress={() => router.push("/AnalyticsScreen")}
-              >
-                <Text style={styles.btnText}>View Dashboard</Text>
-              </TouchableOpacity>
+                            {/* Dual Spend & Income Stats */}
+                            <View style={[styles.dualStats, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                                <View style={styles.statBox}>
+                                    <View style={styles.statTitleRow}>
+                                        <View style={[styles.statDot, { backgroundColor: theme.colors.rose }]} />
+                                        <Text style={[styles.statLabel, { color: theme.colors.muted }]}>Spent</Text>
+                                    </View>
+                                    <Text style={[styles.statValue, { color: theme.colors.rose }]}>
+                                        ₹{formatIndianCurrency(monthDebits, 0)}
+                                    </Text>
+                                </View>
 
-              <TouchableOpacity
-                style={[styles.btn, { backgroundColor: "#6b7280" }]}
-                onPress={() => router.push("/AnalyticsAdvancedScreen")}
-              >
-                <Text style={styles.btnText}>Advanced Analytics</Text>
-              </TouchableOpacity> */}
+                                <View style={[styles.statDivider, { backgroundColor: theme.colors.cardBorder }]} />
 
-              <TouchableOpacity
-                style={[styles.btn, { backgroundColor: "#f59e0b" }]}
-                onPress={() => router.push("/TrendsScreen")}
-              >
-                <Text style={styles.btnText}>Monthly / Weekly Trends</Text>
-              </TouchableOpacity>
+                                <View style={styles.statBox}>
+                                    <View style={styles.statTitleRow}>
+                                        <View style={[styles.statDot, { backgroundColor: theme.colors.emerald }]} />
+                                        <Text style={[styles.statLabel, { color: theme.colors.muted }]}>Earned</Text>
+                                    </View>
+                                    <Text style={[styles.statValue, { color: theme.colors.emerald }]}>
+                                        ₹{formatIndianCurrency(monthCredits, 0)}
+                                    </Text>
+                                </View>
+                            </View>
 
-              <TouchableOpacity
-                style={[styles.btn, { backgroundColor: "#b76022ff" }]}
-                onPress={() => router.push("/CategoryTagTrends")}
-              >
-                <Text style={styles.btnText}>Category tag trends</Text>
-              </TouchableOpacity>
+                            {/* Monthly Budget Progress Bar */}
+                            <View style={styles.budgetRow}>
+                                <View style={styles.budgetLabels}>
+                                    <Text style={[styles.budgetSmall, { color: theme.colors.muted }]}>
+                                        Monthly Budget ({budgetPercent}%)
+                                    </Text>
+                                    <Text style={[styles.budgetSmall, { color: theme.colors.textSecondary }]}>
+                                        ₹{formatIndianCurrency(monthDebits, 0)} / ₹{formatIndianCurrency(monthlyLimit, 0)}
+                                    </Text>
+                                </View>
+                                <View style={[styles.progressBarTrack, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                    <View
+                                        style={[
+                                            styles.progressBarFill,
+                                            {
+                                                width: `${budgetPercent}%`,
+                                                backgroundColor:
+                                                    budgetPercent > 100
+                                                        ? theme.colors.danger
+                                                        : budgetPercent > 75
+                                                            ? theme.colors.warning
+                                                            : theme.colors.primary,
+                                            },
+                                        ]}
+                                    />
+                                </View>
+                            </View>
+                        </View>
 
-            </>
-          ) : (
-            <>
-              <TouchableOpacity style={[styles.btn, { backgroundColor: "#2563eb" }]} onPress={() => router.push("/SignInScreen")}>
-                <Text style={styles.btnText}>Sign in</Text>
-              </TouchableOpacity>
+                        {/* Quick Primary Action: Add Expense Button */}
+                        <TouchableOpacity
+                            activeOpacity={0.85}
+                            onPress={() => router.push("/AddExpenseScreen")}
+                            style={[styles.primaryAddBtn, { backgroundColor: theme.colors.primary }]}
+                        >
+                            <View style={styles.addBtnContent}>
+                                <View style={styles.addBtnIcon}>
+                                    <IconPlus size={20} color="#FFFFFF" />
+                                </View>
+                                <Text style={styles.primaryAddText}>Add New Transaction</Text>
+                            </View>
+                            <Text style={styles.quickAddHint}>Debit / Credit</Text>
+                        </TouchableOpacity>
 
-              <TouchableOpacity style={[styles.btn, { backgroundColor: "#10b981" }]} onPress={() => router.push("/SignUpScreen")}>
-                <Text style={styles.btnText}>Create account</Text>
-              </TouchableOpacity>
+                        {/* Quick Actions Grid */}
+                        <View style={styles.sectionHeaderRow}>
+                            <Text style={[styles.sectionTitle, { color: theme.colors.text }]}>Quick Hub</Text>
+                        </View>
 
-              <TouchableOpacity style={[styles.btn, { backgroundColor: "#fff", borderWidth: 1, borderColor: "#e5e7eb" }]} onPress={() => router.push("/AddExpenseScreen")}>
-                <Text style={[styles.btnText, { color: "#374151" }]}>Skip (go to Add Expense)</Text>
-              </TouchableOpacity>
-            </>
-          )}
-        </View>
+                        <View style={styles.gridContainer}>
+                            {/* SMS Inbox */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                onPress={() => router.push("/MessagesInboxScreen")}
+                                style={[styles.gridCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
+                            >
+                                <View style={[styles.gridIconWrap, { backgroundColor: "rgba(14, 165, 233, 0.12)" }]}>
+                                    <IconMessage size={22} color="#0EA5E9" />
+                                </View>
+                                <Text style={[styles.gridCardTitle, { color: theme.colors.text }]}>SMS Detects</Text>
+                                <Text style={[styles.gridCardSub, { color: theme.colors.muted }]}>Auto scan inbox</Text>
+                            </TouchableOpacity>
 
-        <Text style={styles.smallNote}>Tip: add tags to prepare custom filters & dashboards later</Text>
-      </View>
-    </SafeAreaView>
-  );
+                            {/* Show Expenses */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                onPress={() => router.push("/ExpensesScreen")}
+                                style={[styles.gridCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
+                            >
+                                <View style={[styles.gridIconWrap, { backgroundColor: "rgba(99, 102, 241, 0.12)" }]}>
+                                    <IconReceipt size={22} color="#6366F1" />
+                                </View>
+                                <Text style={[styles.gridCardTitle, { color: theme.colors.text }]}>Transactions</Text>
+                                <Text style={[styles.gridCardSub, { color: theme.colors.muted }]}>Timeline & calendar</Text>
+                            </TouchableOpacity>
+
+                            {/* Trends & Insights */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                onPress={() => router.push("/TrendsScreen")}
+                                style={[styles.gridCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
+                            >
+                                <View style={[styles.gridIconWrap, { backgroundColor: "rgba(245, 158, 11, 0.12)" }]}>
+                                    <IconChart size={22} color="#F59E0B" />
+                                </View>
+                                <Text style={[styles.gridCardTitle, { color: theme.colors.text }]}>Trends & Limit</Text>
+                                <Text style={[styles.gridCardSub, { color: theme.colors.muted }]}>Weekly & monthly</Text>
+                            </TouchableOpacity>
+
+                            {/* Category Tag Trends */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                onPress={() => router.push("/CategoryTagTrends")}
+                                style={[styles.gridCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
+                            >
+                                <View style={[styles.gridIconWrap, { backgroundColor: "rgba(16, 185, 129, 0.12)" }]}>
+                                    <IconTag size={22} color="#10B981" />
+                                </View>
+                                <Text style={[styles.gridCardTitle, { color: theme.colors.text }]}>Categories</Text>
+                                <Text style={[styles.gridCardSub, { color: theme.colors.muted }]}>Tags & insights</Text>
+                            </TouchableOpacity>
+                        </View>
+
+                        {/* Recent Transactions List */}
+                        <View style={[styles.sectionHeaderRow, { marginTop: 24 }]}>
+                            <Text style={[styles.sectionTitle, { color: theme.colors.text }]}>Recent Activity</Text>
+                            <TouchableOpacity
+                                activeOpacity={0.7}
+                                onPress={() => router.push("/ExpensesScreen")}
+                                style={styles.seeAllBtn}
+                            >
+                                <Text style={[styles.seeAllText, { color: theme.colors.primary }]}>View All</Text>
+                                <IconChevronRight size={14} color={theme.colors.primary} />
+                            </TouchableOpacity>
+                        </View>
+
+                        {loadingExpenses ? (
+                            <ActivityIndicator size="small" color={theme.colors.primary} style={{ marginVertical: 20 }} />
+                        ) : recentExpenses.length === 0 ? (
+                            <View style={[styles.emptyCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                                <Text style={styles.emptyEmoji}>💳</Text>
+                                <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>No transactions yet</Text>
+                                <Text style={[styles.emptySub, { color: theme.colors.muted }]}>
+                                    Tap the button above to add your first expense or income!
+                                </Text>
+                            </View>
+                        ) : (
+                            <View style={[styles.recentListCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                                {recentExpenses.map((exp, index) => {
+                                    const isCredit = exp.type === "credit";
+                                    const categoryEmoji = CATEGORY_ICONS[exp.category || "Other"] || "💸";
+                                    const isLast = index === recentExpenses.length - 1;
+                                    const dateStr =
+                                        exp.date instanceof Date
+                                            ? exp.date.toLocaleDateString(undefined, { month: "short", day: "numeric" })
+                                            : "Recent";
+
+                                    return (
+                                        <TouchableOpacity
+                                            key={exp.id}
+                                            activeOpacity={0.75}
+                                            onPress={() => router.push("/ExpensesScreen")}
+                                            style={[
+                                                styles.recentItemRow,
+                                                !isLast && { borderBottomColor: theme.colors.cardBorder, borderBottomWidth: StyleSheet.hairlineWidth },
+                                            ]}
+                                        >
+                                            <View style={[styles.catEmojiWrap, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                                <Text style={styles.catEmoji}>{categoryEmoji}</Text>
+                                            </View>
+
+                                            <View style={styles.recentItemInfo}>
+                                                <Text style={[styles.recentItemTitle, { color: theme.colors.text }]} numberOfLines={1}>
+                                                    {exp.description}
+                                                </Text>
+                                                <Text style={[styles.recentItemMeta, { color: theme.colors.muted }]}>
+                                                    {dateStr} • {exp.category || "Uncategorized"}
+                                                </Text>
+                                            </View>
+
+                                            <Text
+                                                style={[
+                                                    styles.recentItemAmount,
+                                                    { color: isCredit ? theme.colors.emerald : theme.colors.rose },
+                                                ]}
+                                            >
+                                                {isCredit ? "+" : "-"}₹{formatIndianCurrency(exp.amount, 2)}
+                                            </Text>
+                                        </TouchableOpacity>
+                                    );
+                                })}
+                            </View>
+                        )}
+
+                        {/* Daily Intention Tip Card */}
+                        <View style={[styles.tipCard, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                            <Text style={styles.tipEmoji}>💡</Text>
+                            <View style={{ flex: 1 }}>
+                                <Text style={[styles.tipTitle, { color: theme.colors.text }]}>Smart Spending Tip</Text>
+                                <Text style={[styles.tipText, { color: theme.colors.muted }]}>
+                                    Tagging your entries as "can reduce" or "single time" helps identify where you can save up to 20% each month.
+                                </Text>
+                            </View>
+                        </View>
+                    </>
+                ) : (
+                    /* Signed Out State */
+                    <View style={styles.welcomeCard}>
+                        <View style={[styles.welcomeHeroCircle, { backgroundColor: theme.colors.primaryGlow }]}>
+                            <Text style={{ fontSize: 48 }}>✨</Text>
+                        </View>
+                        <Text style={[styles.welcomeTitle, { color: theme.colors.text }]}>Welcome to Spendly</Text>
+                        <Text style={[styles.welcomeSub, { color: theme.colors.muted }]}>
+                            Effortlessly track expenses, auto-detect bank SMS, and master your monthly budget.
+                        </Text>
+
+                        <View style={styles.welcomeActions}>
+                            <TouchableOpacity
+                                activeOpacity={0.85}
+                                style={[styles.welcomeBtnPrimary, { backgroundColor: theme.colors.primary }]}
+                                onPress={() => router.push("/SignInScreen")}
+                            >
+                                <Text style={styles.welcomeBtnPrimaryText}>Sign In</Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                                activeOpacity={0.85}
+                                style={[styles.welcomeBtnSecondary, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
+                                onPress={() => router.push("/SignUpScreen")}
+                            >
+                                <Text style={[styles.welcomeBtnSecondaryText, { color: theme.colors.text }]}>Create Free Account</Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                                activeOpacity={0.7}
+                                style={styles.skipBtn}
+                                onPress={() => router.push("/AddExpenseScreen")}
+                            >
+                                <Text style={[styles.skipBtnText, { color: theme.colors.muted }]}>Continue as Guest →</Text>
+                            </TouchableOpacity>
+                        </View>
+                    </View>
+                )}
+            </ScrollView>
+        </SafeAreaView>
+    );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: "#0f172a" },
-  topBackground: {
-    height: Platform.OS === "ios" ? 220 : 200,
-    backgroundColor: "transparent",
-  },
-  circleA: {
-    position: "absolute",
-    top: -40,
-    left: -50,
-    width: 260,
-    height: 260,
-    borderRadius: 130,
-    backgroundColor: "#1e293b",
-    opacity: 0.9,
-    transform: [{ rotate: "12deg" }],
-  },
-  circleB: {
-    position: "absolute",
-    top: -80,
-    right: -30,
-    width: 200,
-    height: 200,
-    borderRadius: 100,
-    backgroundColor: "#0ea5a4",
-    opacity: 0.12,
-  },
-  container: {
-    flex: 1,
-    paddingHorizontal: 20,
-    backgroundColor: "#f8fafc",
-    marginTop: -80,
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    paddingTop: 36,
-  },
-  logo: { fontSize: 40, textAlign: "center", marginBottom: 6 },
-  hint: { color: "#6b7280", textAlign: "center", marginBottom: 18 },
-  card: {
-    backgroundColor: "#fff",
-    padding: 18,
-    borderRadius: 14,
-    elevation: 4,
-    shadowColor: "#000",
-    shadowOpacity: 0.06,
-    shadowRadius: 12,
-  },
-  welcome: { fontSize: 18, fontWeight: "800", color: "#111827", textAlign: "center" },
-  email: { textAlign: "center", color: "#6b7280", marginTop: 6 },
-  btn: {
-    width: "100%",
-    padding: 14,
-    borderRadius: 12,
-    alignItems: "center",
-    marginBottom: 12,
-  },
-  btnText: { color: "#fff", fontWeight: "700" },
-  smallNote: { textAlign: "center", color: "#9ca3af", marginTop: 12 },
-  logoutBtn: {
-    position: "absolute",
-    bottom: Platform.OS === "ios" ? 48 : 50,
-    right: 16,
-    backgroundColor: "#ef4444",
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 999,
-    zIndex: 40,
-    elevation: 6,
-    shadowColor: "#000",
-    shadowOpacity: 0.12,
-    shadowRadius: 8,
-  },
-  logoutText: { color: "#fff", fontWeight: "700" },
+    safe: {
+        flex: 1,
+    },
+    topBar: {
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        paddingHorizontal: 20,
+        paddingVertical: 14,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+    },
+    brandRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 12,
+    },
+    brandIconWrap: {
+        width: 38,
+        height: 38,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    brandName: {
+        fontSize: 18,
+        fontWeight: "900",
+        letterSpacing: -0.4,
+    },
+    brandSub: {
+        fontSize: 11,
+        fontWeight: "500",
+        marginTop: 1,
+    },
+    topActions: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+    },
+    iconBtn: {
+        width: 38,
+        height: 38,
+        borderRadius: 12,
+        borderWidth: 1,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    scrollContent: {
+        paddingHorizontal: 20,
+        paddingTop: 16,
+        paddingBottom: 40,
+    },
+    centerBox: {
+        paddingVertical: 60,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    heroCard: {
+        borderRadius: 20,
+        borderWidth: 1,
+        padding: 20,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.08,
+        shadowRadius: 16,
+        elevation: 4,
+    },
+    heroHeader: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "flex-start",
+    },
+    heroPeriod: {
+        fontSize: 13,
+        fontWeight: "600",
+        textTransform: "uppercase",
+        letterSpacing: 0.5,
+    },
+    heroBalance: {
+        fontSize: 32,
+        fontWeight: "900",
+        marginTop: 4,
+        letterSpacing: -0.5,
+    },
+    statusBadge: {
+        paddingHorizontal: 10,
+        paddingVertical: 5,
+        borderRadius: 999,
+    },
+    statusBadgeText: {
+        fontSize: 11,
+        fontWeight: "700",
+    },
+    dualStats: {
+        flexDirection: "row",
+        marginTop: 18,
+        borderRadius: 14,
+        borderWidth: 1,
+        paddingVertical: 12,
+        paddingHorizontal: 16,
+    },
+    statBox: {
+        flex: 1,
+    },
+    statTitleRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+    },
+    statDot: {
+        width: 6,
+        height: 6,
+        borderRadius: 3,
+    },
+    statLabel: {
+        fontSize: 12,
+        fontWeight: "600",
+    },
+    statValue: {
+        fontSize: 17,
+        fontWeight: "800",
+        marginTop: 4,
+    },
+    statDivider: {
+        width: 1,
+        marginHorizontal: 12,
+    },
+    budgetRow: {
+        marginTop: 18,
+    },
+    budgetLabels: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        marginBottom: 8,
+    },
+    budgetSmall: {
+        fontSize: 11,
+        fontWeight: "600",
+    },
+    progressBarTrack: {
+        height: 8,
+        borderRadius: 4,
+        overflow: "hidden",
+    },
+    progressBarFill: {
+        height: "100%",
+        borderRadius: 4,
+    },
+    primaryAddBtn: {
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        borderRadius: 16,
+        paddingVertical: 14,
+        paddingHorizontal: 18,
+        marginTop: 16,
+        shadowColor: "#0EA5E9",
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.25,
+        shadowRadius: 12,
+        elevation: 6,
+    },
+    addBtnContent: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 12,
+    },
+    addBtnIcon: {
+        width: 32,
+        height: 32,
+        borderRadius: 10,
+        backgroundColor: "rgba(255, 255, 255, 0.22)",
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    primaryAddText: {
+        color: "#FFFFFF",
+        fontSize: 15,
+        fontWeight: "800",
+    },
+    quickAddHint: {
+        color: "rgba(255, 255, 255, 0.8)",
+        fontSize: 12,
+        fontWeight: "600",
+    },
+    sectionHeaderRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        marginTop: 22,
+        marginBottom: 12,
+    },
+    sectionTitle: {
+        fontSize: 16,
+        fontWeight: "800",
+        letterSpacing: -0.3,
+    },
+    seeAllBtn: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 2,
+    },
+    seeAllText: {
+        fontSize: 13,
+        fontWeight: "700",
+    },
+    gridContainer: {
+        flexDirection: "row",
+        flexWrap: "wrap",
+        gap: 12,
+    },
+    gridCard: {
+        width: "48%",
+        borderRadius: 16,
+        borderWidth: 1,
+        padding: 14,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.04,
+        shadowRadius: 8,
+        elevation: 2,
+    },
+    gridIconWrap: {
+        width: 42,
+        height: 42,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+        marginBottom: 10,
+    },
+    gridCardTitle: {
+        fontSize: 14,
+        fontWeight: "800",
+        marginBottom: 2,
+    },
+    gridCardSub: {
+        fontSize: 11,
+        fontWeight: "500",
+    },
+    emptyCard: {
+        borderRadius: 16,
+        borderWidth: 1,
+        padding: 24,
+        alignItems: "center",
+    },
+    emptyEmoji: {
+        fontSize: 36,
+        marginBottom: 8,
+    },
+    emptyTitle: {
+        fontSize: 15,
+        fontWeight: "800",
+        marginBottom: 4,
+    },
+    emptySub: {
+        fontSize: 12,
+        textAlign: "center",
+        lineHeight: 18,
+    },
+    recentListCard: {
+        borderRadius: 18,
+        borderWidth: 1,
+        overflow: "hidden",
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.04,
+        shadowRadius: 8,
+        elevation: 2,
+    },
+    recentItemRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        paddingVertical: 14,
+        paddingHorizontal: 16,
+        gap: 12,
+    },
+    catEmojiWrap: {
+        width: 40,
+        height: 40,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    catEmoji: {
+        fontSize: 20,
+    },
+    recentItemInfo: {
+        flex: 1,
+    },
+    recentItemTitle: {
+        fontSize: 14,
+        fontWeight: "700",
+        marginBottom: 2,
+    },
+    recentItemMeta: {
+        fontSize: 11,
+        fontWeight: "500",
+    },
+    recentItemAmount: {
+        fontSize: 15,
+        fontWeight: "800",
+    },
+    tipCard: {
+        flexDirection: "row",
+        alignItems: "flex-start",
+        gap: 12,
+        borderRadius: 16,
+        borderWidth: 1,
+        padding: 16,
+        marginTop: 20,
+    },
+    tipEmoji: {
+        fontSize: 24,
+    },
+    tipTitle: {
+        fontSize: 13,
+        fontWeight: "800",
+        marginBottom: 3,
+    },
+    tipText: {
+        fontSize: 12,
+        lineHeight: 18,
+    },
+    welcomeCard: {
+        alignItems: "center",
+        paddingVertical: 36,
+    },
+    welcomeHeroCircle: {
+        width: 90,
+        height: 90,
+        borderRadius: 45,
+        alignItems: "center",
+        justifyContent: "center",
+        marginBottom: 20,
+    },
+    welcomeTitle: {
+        fontSize: 26,
+        fontWeight: "900",
+        letterSpacing: -0.5,
+        textAlign: "center",
+        marginBottom: 8,
+    },
+    welcomeSub: {
+        fontSize: 14,
+        textAlign: "center",
+        lineHeight: 22,
+        paddingHorizontal: 20,
+        marginBottom: 32,
+    },
+    welcomeActions: {
+        width: "100%",
+        gap: 12,
+    },
+    welcomeBtnPrimary: {
+        paddingVertical: 15,
+        borderRadius: 14,
+        alignItems: "center",
+        shadowColor: "#0EA5E9",
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.2,
+        shadowRadius: 10,
+        elevation: 4,
+    },
+    welcomeBtnPrimaryText: {
+        color: "#FFFFFF",
+        fontSize: 15,
+        fontWeight: "800",
+    },
+    welcomeBtnSecondary: {
+        paddingVertical: 15,
+        borderRadius: 14,
+        borderWidth: 1,
+        alignItems: "center",
+    },
+    welcomeBtnSecondaryText: {
+        fontSize: 15,
+        fontWeight: "800",
+    },
+    skipBtn: {
+        paddingVertical: 10,
+        alignItems: "center",
+        marginTop: 6,
+    },
+    skipBtnText: {
+        fontSize: 13,
+        fontWeight: "600",
+    },
 });

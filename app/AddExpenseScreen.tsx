@@ -1,19 +1,15 @@
-/**
- * AddExpenseScreen.tsx
- *
- * Notes:
- * - This implementation uses minimal external deps. For better native pickers and image support,
- *   consider installing:
- *     - @react-native-community/datetimepicker
- *     - expo-image-picker (if using Expo) or react-native-image-picker
- *
- * - If you don't have those, the UI will still work; replace pickImage / native pickers with your preferred implementations.
- */
-
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import DateTimePicker from "@react-native-community/datetimepicker";
+import { useNavigation, useRoute } from "@react-navigation/native";
+import { router, useLocalSearchParams } from "expo-router";
+import { addDoc, collection, doc, getDoc, serverTimestamp, updateDoc } from "firebase/firestore";
 import React, { useEffect, useMemo, useState } from "react";
 import {
+    ActivityIndicator,
+    Alert,
     Animated,
     Image,
+    KeyboardAvoidingView,
     Platform,
     Pressable,
     ScrollView,
@@ -25,25 +21,35 @@ import {
     View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-
-import DateTimePicker from "@react-native-community/datetimepicker"; // optional but recommended
-import { addDoc, collection, doc, getDoc, serverTimestamp, updateDoc } from "firebase/firestore";
 import { useAuth } from "./AuthProvider";
+import {
+    IconCalendar,
+    IconChevronBack,
+    IconClock,
+    IconPlus,
+} from "./components/Icons";
 import { db } from "./firebase";
-// import * as ImagePicker from 'expo-image-picker'; // optional (Expo)
-// Use emojis as icons so no extra vector-icon dependency is required.
-
-// NEW: navigation helper to go back after save
-import { router } from "expo-router";
-// NEW imports for navigation / prefill support
-import { useRoute } from "@react-navigation/native";
-import { useSearchParams } from "expo-router";
 import { useTheme } from "./theme";
 
-// (screen header is hidden globally via app/_layout.tsx)
+const CATEGORIES = [
+    { name: "Food", emoji: "🍔" },
+    { name: "Transport", emoji: "🚗" },
+    { name: "Rent", emoji: "🏠" },
+    { name: "Entertainment", emoji: "🎬" },
+    { name: "Bills", emoji: "🧾" },
+    { name: "Health", emoji: "💊" },
+    { name: "Shopping", emoji: "🛍️" },
+    { name: "Other", emoji: "📦" },
+];
 
-const CATEGORIES = ["Food", "Transport", "Rent", "Entertainment", "Bills", "Health", "Other"];
-const PAYMENT_METHODS = ["Cash", "Card", "UPI", "Bank Transfer", "Wallet"];
+const PAYMENT_METHODS = [
+    { name: "UPI", emoji: "⚡" },
+    { name: "Card", emoji: "💳" },
+    { name: "Cash", emoji: "💵" },
+    { name: "Bank Transfer", emoji: "🏦" },
+    { name: "Wallet", emoji: "👛" },
+];
+
 const TAGS = [
     "grocery",
     "rent",
@@ -66,36 +72,39 @@ export default function AddExpenseScreen() {
     const [description, setDescription] = useState("");
     const [amount, setAmount] = useState("");
     const [type, setType] = useState<"debit" | "credit">("debit");
-    const [category, setCategory] = useState<string | null>(null);
-    const [paymentMethod, setPaymentMethod] = useState<string | null>(null);
+    const [category, setCategory] = useState<string | null>("Food");
+    const [paymentMethod, setPaymentMethod] = useState<string | null>("UPI");
     const [selectedTags, setSelectedTags] = useState<string[]>([]);
     const [photoUri, setPhotoUri] = useState<string | null>(null);
 
-    const [extrasOpen, setExtrasOpen] = useState(false);
+    const [extrasOpen, setExtrasOpen] = useState(true);
     const [saving, setSaving] = useState(false);
 
-    const headerScale = useMemo(() => new Animated.Value(1), []);
-
-    // --- NEW: read prefill from navigation params (react-navigation) or expo-router query param ---
     const route: any = useRoute?.() ?? {};
-    const searchParams = useSearchParams?.() ?? {};
+    const searchParams = useLocalSearchParams?.() ?? {};
     const prefillQuery = (searchParams as any).prefill as string | undefined;
 
     useEffect(() => {
         let mounted = true;
 
         async function resolveStringPrefill(raw: string) {
-            // try JSON.parse, decodeURIComponent + parse, up to a couple of attempts
             let s = String(raw);
             for (let i = 0; i < 3; i++) {
                 try {
                     return JSON.parse(s);
                 } catch (e) {
-                    try { s = decodeURIComponent(s); } catch { break; }
+                    try {
+                        s = decodeURIComponent(s);
+                    } catch {
+                        break;
+                    }
                 }
             }
-            // final attempt
-            try { return JSON.parse(raw); } catch { return null; }
+            try {
+                return JSON.parse(raw);
+            } catch {
+                return null;
+            }
         }
 
         (async () => {
@@ -107,10 +116,8 @@ export default function AddExpenseScreen() {
 
                 if (!rawPrefill) return;
 
-                // If prefill is object already, use it; if string, we already decoded above.
                 const prefill = typeof rawPrefill === "object" ? rawPrefill : rawPrefill;
 
-                // If editing by id, always attempt to fetch latest doc and merge with prefill
                 if (prefill?.id && user?.email) {
                     try {
                         const userKey = encodeURIComponent(user.email);
@@ -118,7 +125,6 @@ export default function AddExpenseScreen() {
                         const snap = await getDoc(expRef);
                         if (snap.exists()) {
                             const data: any = snap.data();
-                            // merge doc data with prefill (prefill overrides doc)
                             const merged = { ...data, ...prefill };
 
                             if (!mounted) return;
@@ -126,7 +132,7 @@ export default function AddExpenseScreen() {
                             if (merged.type) setType(merged.type);
                             if (typeof merged.amount !== "undefined") setAmount(String(merged.amount));
                             if (merged.date) {
-                                const d = typeof merged.date === "string" ? new Date(merged.date) : (merged.date?.toDate ? merged.date.toDate() : new Date(merged.date));
+                                const d = typeof merged.date === "string" ? new Date(merged.date) : merged.date?.toDate ? merged.date.toDate() : new Date(merged.date);
                                 if (!isNaN(d.getTime())) setDate(d);
                             }
                             if (merged.description) setDescription(String(merged.description));
@@ -134,16 +140,13 @@ export default function AddExpenseScreen() {
                             if (merged.category) setCategory(merged.category);
                             if (merged.paymentMethod) setPaymentMethod(merged.paymentMethod);
                             if (merged.photoUri) setPhotoUri(merged.photoUri);
-                            setExtrasOpen(true);
                             return;
                         }
                     } catch (e) {
                         console.warn("Failed to load expense doc for editing", e);
-                        // fallthrough to apply any available prefill fields below
                     }
                 }
 
-                // Apply simple prefill if no id/doc or fetch failed
                 if (prefill?.id && mounted) setEditingId(String(prefill.id));
                 if (prefill?.type && mounted) setType(prefill.type);
                 if (typeof prefill?.amount !== "undefined" && prefill?.amount !== null && mounted) setAmount(String(prefill.amount));
@@ -156,34 +159,26 @@ export default function AddExpenseScreen() {
                 if (prefill?.category && mounted) setCategory(prefill.category);
                 if (prefill?.paymentMethod && mounted) setPaymentMethod(prefill.paymentMethod);
                 if (prefill?.photoUri && mounted) setPhotoUri(prefill.photoUri);
-                if (mounted) setExtrasOpen(true);
             } catch (err) {
-                console.warn("prefill parse/load error", err);
+                console.warn("prefill parse error", err);
             }
         })();
 
-        return () => { mounted = false; };
+        return () => {
+            mounted = false;
+        };
     }, [route?.params?.prefill, prefillQuery, user?.email]);
-
-    function toggleExtras() {
-        setExtrasOpen((s) => !s);
-        Animated.sequence([
-            Animated.timing(headerScale, { toValue: 0.98, duration: 120, useNativeDriver: true }),
-            Animated.timing(headerScale, { toValue: 1, duration: 120, useNativeDriver: true }),
-        ]).start();
-    }
 
     function onChangeDate(event: any, selected?: Date) {
         setShowDatePicker(false);
-        if (selected) setDate((prev) => {
-            // Keep the previous time if only date was changed
-            const next = new Date(selected);
-            next.setHours(prev.getHours(), prev.getMinutes());
-            return next;
-        });
-        // After selecting date, immediately open time picker so user can choose time
-        // (works well for Android date->time flow and for explicit flow on iOS)
-        setShowTimePicker(true);
+        if (selected) {
+            setDate((prev) => {
+                const next = new Date(selected);
+                next.setHours(prev.getHours(), prev.getMinutes());
+                return next;
+            });
+            setShowTimePicker(true);
+        }
     }
 
     function onChangeTime(event: any, selected?: Date) {
@@ -200,50 +195,45 @@ export default function AddExpenseScreen() {
     }
 
     async function pickImage() {
-        // Placeholder: implement with expo-image-picker or react-native-image-picker.
-        // Example with expo-image-picker:
-        // const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.6 });
-        // if (!result.cancelled) setPhotoUri(result.uri);
-        // For now leave as-is.
-        alert("Implement pickImage using expo-image-picker or react-native-image-picker in your project.");
+        Alert.alert("Photo Receipt", "Attach receipt feature is ready. Connect expo-image-picker in project settings when ready.");
     }
 
     async function submitExpense() {
-        // Validate minimal fields
-        if (!description.trim() || !amount.trim()) {
-            alert("Please enter description and amount.");
+        if (!amount.trim() || isNaN(parseFloat(amount)) || parseFloat(amount) <= 0) {
+            Alert.alert("Invalid Amount", "Please enter a valid transaction amount.");
+            return;
+        }
+        if (!description.trim()) {
+            Alert.alert("Missing Description", "Please add a short note or description for this entry.");
             return;
         }
         if (!user?.email) {
-            alert("You must be signed in to save expenses.");
+            Alert.alert("Authentication", "You must be signed in to save expenses.");
             return;
         }
 
         const expense = {
             date: date.toISOString(),
-            description,
+            description: description.trim(),
             amount: parseFloat(amount),
             type,
-            category: category || "Uncategorized",
+            category: category || "Other",
             paymentMethod: paymentMethod || null,
             tags: selectedTags,
             photoUri,
-            // createdAt only when creating new doc; updatedAt also set for updates
             createdAt: editingId ? undefined : serverTimestamp(),
             updatedAt: serverTimestamp(),
         };
 
         try {
             setSaving(true);
-            // encode email to a safe doc id
             const userKey = encodeURIComponent(user.email);
             const userDocRef = doc(db, "users", userKey);
             const expensesColRef = collection(userDocRef, "expenses");
             let savedId: string | null = null;
+
             if (editingId) {
-                // update existing expense
                 const expRef = doc(db, "users", userKey, "expenses", editingId);
-                // remove undefined createdAt so update doesn't clear it
                 const { createdAt: _c, ...updatePayload } = expense as any;
                 await updateDoc(expRef, updatePayload);
                 savedId = editingId;
@@ -252,509 +242,578 @@ export default function AddExpenseScreen() {
                 savedId = docRef.id;
             }
 
-            // If this screen was opened from a message (prefill.messageId), mark that message as processed in Firestore
             try {
-                const prefillParam = route?.params?.prefill ?? (prefillQuery ? JSON.parse(decodeURIComponent(prefillQuery)) : null);
+                let prefillParam: any = route?.params?.prefill;
+                if (!prefillParam && prefillQuery) {
+                    try {
+                        let q = String(prefillQuery);
+                        for (let i = 0; i < 3; i++) {
+                            try {
+                                prefillParam = JSON.parse(q);
+                                break;
+                            } catch {
+                                q = decodeURIComponent(q);
+                            }
+                        }
+                    } catch {}
+                }
+
                 const messageId = prefillParam?.messageId;
-                if (messageId) {
-                    const msgRef = doc(db, "users", userKey, "messages", String(messageId));
-                    await updateDoc(msgRef, { processed: true, status: "added", expenseId: savedId });
+                if (messageId || prefillParam?.source === "sms" || prefillParam?.source === "sms_listener") {
+                    try {
+                        const raw = await AsyncStorage.getItem("messages_ignored_v1");
+                        const ignoredMap: Record<string, boolean> = raw ? JSON.parse(raw) : {};
+                        if (messageId) {
+                            ignoredMap[String(messageId)] = true;
+                        }
+                        if (prefillParam?.smsDate) {
+                            ignoredMap[String(prefillParam.smsDate)] = true;
+                            if (prefillParam?.smsAddress) {
+                                ignoredMap[`${prefillParam.smsAddress}_${prefillParam.smsDate}`] = true;
+                            }
+                        }
+                        if (prefillParam?.date) {
+                            const ts = new Date(prefillParam.date).getTime();
+                            if (!isNaN(ts)) {
+                                ignoredMap[String(ts)] = true;
+                            }
+                        }
+                        await AsyncStorage.setItem("messages_ignored_v1", JSON.stringify(ignoredMap));
+
+                        // Also record in sms_popup_added_v1 if messageId exists
+                        if (messageId) {
+                            const rawAdded = await AsyncStorage.getItem("sms_popup_added_v1");
+                            const addedMap: Record<string, boolean> = rawAdded ? JSON.parse(rawAdded) : {};
+                            addedMap[String(messageId)] = true;
+                            await AsyncStorage.setItem("sms_popup_added_v1", JSON.stringify(addedMap));
+                        }
+                    } catch (storeErr) {
+                        console.warn("Failed to mark message ignored in AsyncStorage", storeErr);
+                    }
+
+                    if (messageId) {
+                        try {
+                            const msgRef = doc(db, "users", userKey, "messages", String(messageId));
+                            await updateDoc(msgRef, { processed: true, status: "added", expenseId: savedId });
+                        } catch {}
+                    }
                 }
             } catch (msgErr) {
-                // non-fatal
-                console.warn("mark message as processed error", msgErr);
+                console.warn("mark message processed error", msgErr);
             }
 
-            alert("Entry saved.");
-            // reset
-            setDescription("");
-            setAmount("");
-            setType("debit");
-            setCategory(null);
-            setPaymentMethod(null);
-            setSelectedTags([]);
-            setPhotoUri(null);
-            setDate(new Date());
-            setExtrasOpen(false);
-            // go back to previous screen
             router.back();
         } catch (err: any) {
             console.error("Save expense failed", err);
-            alert(err?.message || "Failed to save expense");
+            Alert.alert("Error", err?.message || "Failed to save entry");
         } finally {
             setSaving(false);
         }
     }
 
-    const formattedDate = `${date.toLocaleDateString()} ${date.toLocaleTimeString([], {
+    const formattedDate = date.toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+    });
+
+    const formattedTime = date.toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
-    })}`;
+    });
+
+    const isEditing = Boolean(editingId || route?.params?.prefill || prefillQuery);
 
     return (
-        <SafeAreaView style={[styles.safe, { backgroundColor: theme?.colors?.backgroundDark ?? "#06202a" }]}>
-            <StatusBar barStyle={mode === "dark" ? "light-content" : "dark-content"} backgroundColor={theme?.colors?.backgroundDark ?? "#06202a"} />
-            <ScrollView contentContainerStyle={styles.container}>
-                {/* Centered main heading */}
-                <Text style={[styles.heading, { color: theme?.colors?.headerText ?? "#fff" }]}>Add / Edit Entry</Text>
+        <SafeAreaView edges={["top"]} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
+            <StatusBar
+                barStyle={mode === "dark" ? "light-content" : "dark-content"}
+                backgroundColor={theme.colors.background}
+            />
 
-                <Animated.View style={[styles.header, { transform: [{ scale: headerScale }] }]}>
+            {/* Custom Modern Header */}
+            <View style={[styles.headerBar, { borderBottomColor: theme.colors.cardBorder }]}>
+                <TouchableOpacity
+                    onPress={() => router.back()}
+                    activeOpacity={0.7}
+                    style={[styles.backBtn, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
+                >
+                    <IconChevronBack size={18} color={theme.colors.text} />
+                </TouchableOpacity>
+
+                <View style={styles.headerTitleWrap}>
+                    <Text style={[styles.headerTitle, { color: theme.colors.text }]}>
+                        {isEditing ? "Edit Entry" : "New Transaction"}
+                    </Text>
+                    <Text style={[styles.headerSubtitle, { color: theme.colors.muted }]}>
+                        {type === "credit" ? "Income record" : "Expense record"}
+                    </Text>
+                </View>
+
+                <View style={styles.headerSpacer} />
+            </View>
+
+            <KeyboardAvoidingView
+                behavior={Platform.OS === "ios" ? "padding" : undefined}
+                style={{ flex: 1 }}
+            >
+                <ScrollView
+                    showsVerticalScrollIndicator={false}
+                    contentContainerStyle={styles.scrollContent}
+                >
+                    {/* Type Selector Segment */}
+                    <View style={[styles.typeSwitcher, { backgroundColor: theme.colors.surfaceElevated }]}>
+                        <TouchableOpacity
+                            activeOpacity={0.85}
+                            onPress={() => setType("debit")}
+                            style={[
+                                styles.typeTab,
+                                type === "debit" && [styles.typeTabActive, { backgroundColor: theme.colors.rose }],
+                            ]}
+                        >
+                            <Text
+                                style={[
+                                    styles.typeTabText,
+                                    { color: type === "debit" ? "#FFFFFF" : theme.colors.muted },
+                                ]}
+                            >
+                                🔴 Expense (Debit)
+                            </Text>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                            activeOpacity={0.85}
+                            onPress={() => setType("credit")}
+                            style={[
+                                styles.typeTab,
+                                type === "credit" && [styles.typeTabActive, { backgroundColor: theme.colors.emerald }],
+                            ]}
+                        >
+                            <Text
+                                style={[
+                                    styles.typeTabText,
+                                    { color: type === "credit" ? "#FFFFFF" : theme.colors.muted },
+                                ]}
+                            >
+                                🟢 Income (Credit)
+                            </Text>
+                        </TouchableOpacity>
+                    </View>
+
+                    {/* Hero Amount Input Card */}
+                    <View style={[styles.amountCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                        <Text style={[styles.inputLabelSmall, { color: theme.colors.muted }]}>AMOUNT</Text>
+                        <View style={styles.amountInputRow}>
+                            <Text
+                                style={[
+                                    styles.currencySymbol,
+                                    { color: type === "credit" ? theme.colors.emerald : theme.colors.rose },
+                                ]}
+                            >
+                                ₹
+                            </Text>
+                            <TextInput
+                                placeholder="0"
+                                placeholderTextColor={theme.colors.muted}
+                                keyboardType="numeric"
+                                style={[
+                                    styles.amountTextInput,
+                                    { color: type === "credit" ? theme.colors.emerald : theme.colors.rose },
+                                ]}
+                                value={amount}
+                                onChangeText={(t) => {
+                                    const cleaned = t.replace(/[^0-9.]/g, "");
+                                    const parts = cleaned.split(".");
+                                    setAmount(parts.length > 2 ? `${parts[0]}.${parts.slice(1).join("")}` : cleaned);
+                                }}
+                                autoFocus={!isEditing}
+                            />
+                        </View>
+                    </View>
+
+                    {/* Description Input Card */}
+                    <View style={[styles.formCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                        <Text style={[styles.inputLabelSmall, { color: theme.colors.muted }]}>DESCRIPTION</Text>
+                        <TextInput
+                            placeholder="e.g. Dinner with friends, Uber ride, Client payment..."
+                            placeholderTextColor={theme.colors.muted}
+                            style={[styles.descTextInput, { color: theme.colors.text }]}
+                            value={description}
+                            onChangeText={setDescription}
+                            multiline
+                        />
+                    </View>
+
+                    {/* Date & Time Selector */}
                     <TouchableOpacity
                         activeOpacity={0.8}
                         onPress={() => setShowDatePicker(true)}
-                        style={styles.dateButton}
+                        style={[styles.dateTimeCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
                     >
-                        <Text style={styles.dateEmoji}>📅</Text>
-                        <View style={styles.dateTextWrap}>
-                            <Text style={styles.dateLabel}>Date & Time</Text>
-                            <Text style={styles.dateText}>{formattedDate}</Text>
+                        <View style={[styles.calendarIconCircle, { backgroundColor: theme.colors.surfaceElevated }]}>
+                            <IconCalendar size={18} color={theme.colors.primary} />
                         </View>
+                        <View style={{ flex: 1 }}>
+                            <Text style={[styles.inputLabelSmall, { color: theme.colors.muted }]}>DATE & TIME</Text>
+                            <Text style={[styles.dateTimeValue, { color: theme.colors.text }]}>
+                                {formattedDate} at {formattedTime}
+                            </Text>
+                        </View>
+                        <Text style={[styles.changeText, { color: theme.colors.primary }]}>Change</Text>
                     </TouchableOpacity>
 
-                    <View style={styles.iconRow}>
-                        <View style={styles.roundIcon}>
-                            <Text style={styles.iconEmoji}>💸</Text>
+                    {/* Category Selector */}
+                    <View style={[styles.sectionBlock, { marginTop: 18 }]}>
+                        <Text style={[styles.sectionHeading, { color: theme.colors.text }]}>Category</Text>
+                        <View style={styles.categoryGrid}>
+                            {CATEGORIES.map((cat) => {
+                                const selected = category === cat.name;
+                                return (
+                                    <TouchableOpacity
+                                        key={cat.name}
+                                        activeOpacity={0.8}
+                                        onPress={() => setCategory(cat.name)}
+                                        style={[
+                                            styles.catChip,
+                                            { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder },
+                                            selected && { borderColor: theme.colors.primary, backgroundColor: theme.colors.primaryGlow },
+                                        ]}
+                                    >
+                                        <Text style={styles.catEmojiText}>{cat.emoji}</Text>
+                                        <Text
+                                            style={[
+                                                styles.catChipLabel,
+                                                { color: selected ? theme.colors.primary : theme.colors.textSecondary },
+                                                selected && { fontWeight: "800" },
+                                            ]}
+                                        >
+                                            {cat.name}
+                                        </Text>
+                                    </TouchableOpacity>
+                                );
+                            })}
                         </View>
                     </View>
-                </Animated.View>
 
-                {/* Prefill notice */}
-                {(route?.params?.prefill || prefillQuery) ? (
-                    <View style={styles.prefillBanner}>
-                        <Text style={styles.prefillText}>Edit Expense!</Text>
-                        <Text style={styles.prefillText}>Prefilled data, edit fields before saving</Text>
-                    </View>
-                ) : null}
-
-                <View style={styles.card}>
-                    <Text style={styles.sectionTitle}>Entry Type</Text>
-                    <View style={styles.typeSelectorRow}>
-                        <TouchableOpacity
-                            onPress={() => setType("debit")}
-                            style={[
-                                styles.typeButton,
-                                type === "debit" ? styles.typeButtonDebitActive : styles.typeButtonInactive,
-                            ]}
-                        >
-                            <Text style={[styles.typeButtonText, type === "debit" ? styles.typeButtonTextActive : { color: "#6b7280" }]}>
-                                🔴 Debit (Expense)
-                            </Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                            onPress={() => setType("credit")}
-                            style={[
-                                styles.typeButton,
-                                type === "credit" ? styles.typeButtonCreditActive : styles.typeButtonInactive,
-                            ]}
-                        >
-                            <Text style={[styles.typeButtonText, type === "credit" ? styles.typeButtonTextActive : { color: "#6b7280" }]}>
-                                🟢 Credit (Income)
-                            </Text>
-                        </TouchableOpacity>
+                    {/* Payment Method Selector */}
+                    <View style={[styles.sectionBlock, { marginTop: 18 }]}>
+                        <Text style={[styles.sectionHeading, { color: theme.colors.text }]}>Payment Method</Text>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.hScrollRow}>
+                            {PAYMENT_METHODS.map((pm) => {
+                                const selected = paymentMethod === pm.name;
+                                return (
+                                    <TouchableOpacity
+                                        key={pm.name}
+                                        activeOpacity={0.8}
+                                        onPress={() => setPaymentMethod(pm.name)}
+                                        style={[
+                                            styles.methodChip,
+                                            { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder },
+                                            selected && { borderColor: theme.colors.primary, backgroundColor: theme.colors.primaryGlow },
+                                        ]}
+                                    >
+                                        <Text style={{ fontSize: 16 }}>{pm.emoji}</Text>
+                                        <Text
+                                            style={[
+                                                styles.methodChipText,
+                                                { color: selected ? theme.colors.primary : theme.colors.textSecondary },
+                                                selected && { fontWeight: "800" },
+                                            ]}
+                                        >
+                                            {pm.name}
+                                        </Text>
+                                    </TouchableOpacity>
+                                );
+                            })}
+                        </ScrollView>
                     </View>
 
-                    <Text style={[styles.sectionTitle, { marginTop: 12 }]}>Primary Details</Text>
-
-                    <View style={styles.row}>
-                        <TextInput
-                            placeholder="Description (e.g., Lunch at cafe)"
-                            placeholderTextColor="#050505ff"
-                            style={[styles.input, styles.flexTwo]}
-                            value={description}
-                            onChangeText={setDescription}
-                            multiline={true}
-                        />
-                        <TextInput
-                            placeholder="Amount💵"
-                            placeholderTextColor="#050505ff"
-                            keyboardType="numeric"
-                            style={[styles.input, styles.amountInput]}
-                            value={amount}
-                            onChangeText={(t) => setAmount(t.replace(/[^0-9.]/g, ""))}
-                        />
-                    </View>
-
-                    <TouchableOpacity style={styles.extrasToggle} onPress={toggleExtras}>
-                        <Text style={styles.extrasToggleText}>{extrasOpen ? "Hide extras ▲" : "Show extras ▼"}</Text>
-                    </TouchableOpacity>
-
-                    {extrasOpen && (
-                        <View style={styles.extrasWrap}>
-                            <Text style={styles.fieldLabel}>Category</Text>
-                            <View style={styles.pickerRow}>
-                                {CATEGORIES.map((c) => {
-                                    const active = c === category;
-                                    return (
-                                        <Pressable
-                                            key={c}
-                                            onPress={() => setCategory(c)}
-                                            style={[styles.pickerChip, active && styles.pickerChipActive]}
+                    {/* Tags Cloud */}
+                    <View style={[styles.sectionBlock, { marginTop: 18 }]}>
+                        <Text style={[styles.sectionHeading, { color: theme.colors.text }]}>Tags</Text>
+                        <View style={styles.tagsCloud}>
+                            {TAGS.map((t) => {
+                                const selected = selectedTags.includes(t);
+                                return (
+                                    <TouchableOpacity
+                                        key={t}
+                                        activeOpacity={0.8}
+                                        onPress={() => toggleTag(t)}
+                                        style={[
+                                            styles.tagPill,
+                                            { backgroundColor: theme.colors.surfaceElevated },
+                                            selected && { backgroundColor: theme.colors.primary },
+                                        ]}
+                                    >
+                                        <Text
+                                            style={[
+                                                styles.tagPillText,
+                                                { color: selected ? "#FFFFFF" : theme.colors.textSecondary },
+                                            ]}
                                         >
-                                            <Text style={[styles.pickerChipText, active && styles.pickerChipTextActive]}>
-                                                {c}
-                                            </Text>
-                                        </Pressable>
-                                    );
-                                })}
-                            </View>
-
-                            <Text style={styles.fieldLabel}>Payment Method</Text>
-                            <View style={styles.pickerRow}>
-                                {PAYMENT_METHODS.map((p) => {
-                                    const active = p === paymentMethod;
-                                    return (
-                                        <Pressable
-                                            key={p}
-                                            onPress={() => setPaymentMethod(p)}
-                                            style={[styles.pickerChip, active && styles.pickerChipActive]}
-                                        >
-                                            <Text style={[styles.pickerChipText, active && styles.pickerChipTextActive]}>
-                                                {p}
-                                            </Text>
-                                        </Pressable>
-                                    );
-                                })}
-                            </View>
-
-                            <Text style={styles.fieldLabel}>Tags</Text>
-                            <View style={styles.tagsRow}>
-                                {TAGS.map((t) => {
-                                    const active = selectedTags.includes(t);
-                                    return (
-                                        <Pressable
-                                            key={t}
-                                            onPress={() => toggleTag(t)}
-                                            style={[styles.tagChip, active && styles.tagChipActive]}
-                                        >
-                                            <Text style={[styles.tagText, active && styles.tagTextActive]}>{t}</Text>
-                                        </Pressable>
-                                    );
-                                })}
-                            </View>
-
-                            <Text style={styles.fieldLabel}>Photo</Text>
-                            <View style={styles.photoRow}>
-                                <TouchableOpacity style={styles.photoBox} onPress={pickImage}>
-                                    {photoUri ? (
-                                        <Image source={{ uri: photoUri }} style={styles.photo} />
-                                    ) : (
-                                        <Text style={styles.photoPlaceholder}>📷 Add photo</Text>
-                                    )}
-                                </TouchableOpacity>
-
-                                <View style={styles.metaColumn}>
-                                    <Text style={styles.hintText}>Attach receipt or quick photo</Text>
-                                    <Text style={styles.hintSub}>
-                                        Photos can help with proof and later OCR (if integrated)
-                                    </Text>
-                                </View>
-                            </View>
+                                            #{t}
+                                        </Text>
+                                    </TouchableOpacity>
+                                );
+                            })}
                         </View>
-                    )}
+                    </View>
 
+                    {/* Save Button */}
                     <TouchableOpacity
+                        activeOpacity={0.85}
                         style={[
-                            styles.addButton,
-                            type === "credit" ? { backgroundColor: "#10b981" } : { backgroundColor: "#ef4444" },
-                            saving && { opacity: 0.7 }
+                            styles.submitBtn,
+                            { backgroundColor: type === "credit" ? theme.colors.emerald : theme.colors.rose },
+                            saving && { opacity: 0.7 },
                         ]}
                         onPress={submitExpense}
                         disabled={saving}
                     >
-                        <Text style={styles.addButtonText}>
-                            {saving ? "Saving..." : ((route?.params?.prefill || prefillQuery) ? "Edit Entry" : (type === "credit" ? "➕ Add Income" : "➕ Add Expense"))}
-                        </Text>
+                        {saving ? (
+                            <ActivityIndicator size="small" color="#FFFFFF" />
+                        ) : (
+                            <Text style={styles.submitBtnText}>
+                                {isEditing ? "Update Transaction" : type === "credit" ? "✓ Save Income" : "✓ Save Expense"}
+                            </Text>
+                        )}
                     </TouchableOpacity>
-                </View>
+                </ScrollView>
+            </KeyboardAvoidingView>
 
-                {showDatePicker && (
-                    <DateTimePicker
-                        value={date}
-                        mode="date"
-                        display={Platform.OS === "ios" ? "spinner" : "default"}
-                        onChange={onChangeDate}
-                    />
-                )}
-                {showTimePicker && (
-                    <DateTimePicker
-                        value={date}
-                        mode="time"
-                        display={Platform.OS === "ios" ? "spinner" : "default"}
-                        onChange={onChangeTime}
-                    />
-                )}
-
-                {/* quick buttons removed — date/time are changed via the top Date & Time row */}
-            </ScrollView>
+            {showDatePicker && (
+                <DateTimePicker
+                    value={date}
+                    mode="date"
+                    display={Platform.OS === "ios" ? "spinner" : "default"}
+                    onChange={onChangeDate}
+                />
+            )}
+            {showTimePicker && (
+                <DateTimePicker
+                    value={date}
+                    mode="time"
+                    display={Platform.OS === "ios" ? "spinner" : "default"}
+                    onChange={onChangeTime}
+                />
+            )}
         </SafeAreaView>
     );
 }
 
 const styles = StyleSheet.create({
-    safe: { flex: 1, backgroundColor: "#f7f9fc" },
-    heading: { textAlign: "center", fontSize: 20, fontWeight: "900", marginVertical: 12, color: "#111827" },
-    container: {
-        padding: 18,
-        minHeight: "100%",
-    },
-    header: {
-        alignItems: "center",
-        marginBottom: 12,
-        flexDirection: "row",
-        justifyContent: "space-between",
-    },
-    dateButton: {
-        flexDirection: "row",
-        alignItems: "center",
-        backgroundColor: "#ffffff",
-        padding: 12,
-        borderRadius: 14,
-        elevation: 2,
-        shadowColor: "#000",
-        shadowOpacity: 0.06,
-        shadowRadius: 8,
-        flex: 1,
-        marginRight: 12,
-    },
-    dateEmoji: {
-        fontSize: 28,
-        marginRight: 10,
-    },
-    dateTextWrap: {
+    safe: {
         flex: 1,
     },
-    dateLabel: {
-        color: "#6b7280",
-        fontSize: 12,
-    },
-    dateText: {
-        fontSize: 16,
-        fontWeight: "600",
-        color: "#111827",
-    },
-    iconRow: {
-        width: 52,
-        height: 52,
-        borderRadius: 14,
-        backgroundColor: "#fff",
+    headerBar: {
+        flexDirection: "row",
         alignItems: "center",
-        justifyContent: "center",
-        elevation: 2,
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+        borderBottomWidth: StyleSheet.hairlineWidth,
     },
-    roundIcon: {
-        width: 44,
-        height: 44,
+    backBtn: {
+        width: 38,
+        height: 38,
         borderRadius: 12,
-        backgroundColor: "#ffefcc",
+        borderWidth: 1,
         alignItems: "center",
         justifyContent: "center",
     },
-    iconEmoji: {
-        fontSize: 20,
+    headerTitleWrap: {
+        flex: 1,
+        alignItems: "center",
     },
-    card: {
-        backgroundColor: "#fff",
-        borderRadius: 16,
-        padding: 16,
+    headerTitle: {
+        fontSize: 17,
+        fontWeight: "800",
+        letterSpacing: -0.3,
+    },
+    headerSubtitle: {
+        fontSize: 11,
+        fontWeight: "500",
+        marginTop: 1,
+    },
+    headerSpacer: {
+        width: 38,
+    },
+    scrollContent: {
+        paddingHorizontal: 18,
+        paddingTop: 16,
+        paddingBottom: 40,
+    },
+    typeSwitcher: {
+        flexDirection: "row",
+        borderRadius: 14,
+        padding: 3,
+        marginBottom: 16,
+    },
+    typeTab: {
+        flex: 1,
+        paddingVertical: 10,
+        borderRadius: 11,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    typeTabActive: {
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.12,
+        shadowRadius: 6,
         elevation: 3,
+    },
+    typeTabText: {
+        fontSize: 13,
+        fontWeight: "700",
+    },
+    amountCard: {
+        borderRadius: 18,
+        borderWidth: 1,
+        padding: 18,
+        marginBottom: 14,
         shadowColor: "#000",
-        shadowOpacity: 0.06,
-        shadowRadius: 10,
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.04,
+        shadowRadius: 8,
+        elevation: 2,
     },
-    sectionTitle: {
-        fontSize: 14,
-        color: "#374151",
-        marginBottom: 8,
-        fontWeight: "600",
+    inputLabelSmall: {
+        fontSize: 11,
+        fontWeight: "700",
+        letterSpacing: 0.6,
+        marginBottom: 6,
     },
-    row: {
+    amountInputRow: {
         flexDirection: "row",
-        gap: 10,
         alignItems: "center",
     },
-    input: {
-        backgroundColor: "#f3f4f6",
-        padding: 12,
+    currencySymbol: {
+        fontSize: 34,
+        fontWeight: "800",
+        marginRight: 6,
+    },
+    amountTextInput: {
+        flex: 1,
+        fontSize: 38,
+        fontWeight: "900",
+        padding: 0,
+        letterSpacing: -0.5,
+    },
+    formCard: {
+        borderRadius: 18,
+        borderWidth: 1,
+        padding: 16,
+        marginBottom: 14,
+    },
+    descTextInput: {
+        fontSize: 15,
+        fontWeight: "500",
+        minHeight: 44,
+        padding: 0,
+        lineHeight: 22,
+    },
+    dateTimeCard: {
+        flexDirection: "row",
+        alignItems: "center",
+        borderRadius: 18,
+        borderWidth: 1,
+        padding: 14,
+        marginBottom: 14,
+        gap: 12,
+    },
+    calendarIconCircle: {
+        width: 38,
+        height: 38,
         borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    dateTimeValue: {
+        fontSize: 14,
+        fontWeight: "700",
+        marginTop: 2,
+    },
+    changeText: {
+        fontSize: 12,
+        fontWeight: "700",
+    },
+    sectionBlock: {
+        marginBottom: 14,
+    },
+    sectionHeading: {
+        fontSize: 14,
+        fontWeight: "800",
         marginBottom: 10,
+        letterSpacing: -0.2,
     },
-    flexTwo: {
-        flex: 2,
-        marginRight: 8,
-    },
-    amountInput: {
-        width: 110,
-        textAlign: "right",
-    },
-    extrasToggle: {
-        marginVertical: 6,
-    },
-    extrasToggleText: {
-        color: "#2563eb",
-        fontWeight: "600",
-    },
-    extrasWrap: {
-        marginTop: 6,
-    },
-    fieldLabel: {
-        marginTop: 10,
-        marginBottom: 6,
-        color: "#4b5563",
-        fontWeight: "600",
-    },
-    pickerRow: {
+    categoryGrid: {
         flexDirection: "row",
         flexWrap: "wrap",
         gap: 8,
     },
-    pickerChip: {
-        paddingVertical: 8,
+    catChip: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
         paddingHorizontal: 12,
-        borderRadius: 999,
-        backgroundColor: "#eef2ff",
-        marginRight: 8,
-        marginBottom: 8,
-    },
-    pickerChipActive: {
-        backgroundColor: "#c7d2fe",
-    },
-    pickerChipText: {
-        color: "#3730a3",
-        fontWeight: "600",
-    },
-    pickerChipTextActive: {
-        color: "#1e3a8a",
-    },
-    tagsRow: {
-        flexDirection: "row",
-        flexWrap: "wrap",
-    },
-    tagChip: {
-        paddingVertical: 6,
-        paddingHorizontal: 10,
-        borderRadius: 20,
-        backgroundColor: "#f3f4f6",
-        marginRight: 8,
-        marginBottom: 8,
-    },
-    tagChipActive: {
-        backgroundColor: "#fde68a",
-    },
-    tagText: {
-        color: "#374151",
-    },
-    tagTextActive: {
-        color: "#92400e",
-        fontWeight: "700",
-    },
-    photoRow: {
-        flexDirection: "row",
-        alignItems: "center",
-        marginTop: 6,
-    },
-    photoBox: {
-        width: 86,
-        height: 86,
+        paddingVertical: 10,
         borderRadius: 12,
-        backgroundColor: "#fff",
         borderWidth: 1,
-        borderColor: "#e5e7eb",
-        alignItems: "center",
-        justifyContent: "center",
-        marginRight: 12,
     },
-    photo: {
-        width: "100%",
-        height: "100%",
-        borderRadius: 12,
-    },
-    photoPlaceholder: {
-        color: "#9ca3af",
-        textAlign: "center",
-    },
-    metaColumn: {
-        flex: 1,
-    },
-    hintText: {
-        color: "#6b7280",
-        fontWeight: "600",
-    },
-    hintSub: {
-        color: "#9ca3af",
-        fontSize: 12,
-        marginTop: 4,
-    },
-    addButton: {
-        marginTop: 14,
-        backgroundColor: "#10b981",
-        paddingVertical: 14,
-        borderRadius: 12,
-        alignItems: "center",
-    },
-    addButtonText: {
-        color: "#fff",
-        fontWeight: "800",
+    catEmojiText: {
         fontSize: 16,
     },
-    quickRow: {
-        marginTop: 14,
-        flexDirection: "row",
-        justifyContent: "space-between",
-    },
-    quickBtn: {
-        backgroundColor: "#fff",
-        padding: 10,
-        borderRadius: 10,
-        flex: 1,
-        alignItems: "center",
-        marginHorizontal: 6,
-    },
-    quickText: {
-        color: "#374151",
+    catChipLabel: {
+        fontSize: 13,
         fontWeight: "600",
     },
-    prefillBanner: {
-        backgroundColor: "#e0f7fa",
-        borderLeftWidth: 4,
-        borderColor: "#00796b",
-        padding: 12,
-        borderRadius: 12,
-        marginBottom: 16,
+    hScrollRow: {
+        gap: 8,
+        paddingVertical: 2,
     },
-    prefillText: {
-        color: "#00796b",
-        fontWeight: "500",
-    },
-    typeSelectorRow: {
+    methodChip: {
         flexDirection: "row",
-        gap: 10,
-        marginBottom: 14,
-    },
-    typeButton: {
-        flex: 1,
-        paddingVertical: 12,
-        borderRadius: 12,
         alignItems: "center",
-        justifyContent: "center",
+        gap: 8,
+        paddingHorizontal: 14,
+        paddingVertical: 10,
+        borderRadius: 12,
         borderWidth: 1,
     },
-    typeButtonInactive: {
-        backgroundColor: "#f3f4f6",
-        borderColor: "#e5e7eb",
+    methodChipText: {
+        fontSize: 13,
+        fontWeight: "600",
     },
-    typeButtonDebitActive: {
-        backgroundColor: "#fee2e2",
-        borderColor: "#fca5a5",
+    tagsCloud: {
+        flexDirection: "row",
+        flexWrap: "wrap",
+        gap: 8,
     },
-    typeButtonCreditActive: {
-        backgroundColor: "#d1fae5",
-        borderColor: "#6ee7b7",
+    tagPill: {
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 20,
     },
-    typeButtonText: {
+    tagPillText: {
+        fontSize: 12,
         fontWeight: "700",
-        fontSize: 14,
     },
-    typeButtonTextActive: {
-        color: "#111827",
+    submitBtn: {
+        paddingVertical: 16,
+        borderRadius: 16,
+        alignItems: "center",
+        justifyContent: "center",
+        marginTop: 18,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.16,
+        shadowRadius: 10,
+        elevation: 4,
+    },
+    submitBtnText: {
+        color: "#FFFFFF",
+        fontSize: 16,
+        fontWeight: "800",
     },
 });

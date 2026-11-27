@@ -1,15 +1,11 @@
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { useNavigation, useRoute } from "@react-navigation/native";
 import { documentDirectory, writeAsStringAsync } from "expo-file-system/legacy";
+import { router, useLocalSearchParams } from "expo-router";
 import * as Sharing from "expo-sharing";
-import { useSearchParams } from "expo-router";
 import {
-    collection,
     deleteDoc,
     doc,
-    onSnapshot,
-    orderBy,
-    query
 } from "firebase/firestore";
 import React, { useEffect, useMemo, useState } from "react";
 import {
@@ -26,36 +22,38 @@ import {
     TextInput,
     TouchableOpacity,
     TouchableWithoutFeedback,
-    View
+    View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "./AuthProvider";
+import {
+    IconCalendar,
+    IconChevronBack,
+    IconChevronRight,
+    IconClose,
+    IconDownload,
+    IconFilter,
+    IconPlus,
+    IconSearch,
+} from "./components/Icons";
+import { Expense, useExpenses } from "./ExpensesProvider";
 import { db } from "./firebase";
+import { useTheme } from "./theme";
 import { formatIndianCurrency } from "./utils/format";
 
-/**
- * ExpensesScreen (updated)
- * - Clicking an item opens a detail popup
- * - Clicking monthly/weekly aggregate opens timeline filtered to that period
- * - Tapping outside modal or Android back closes modal
- * - UI refreshed (cards, spacing, buttons)
- */
-
-type Expense = {
-    id: string;
-    date: Date;
-    description: string;
-    amount: number;
-    type?: "debit" | "credit";
-    category?: string;
-    paymentMethod?: string | null;
-    tags?: string[];
-    photoUri?: string | null;
-    createdAt?: any;
-};
-
-const VIEW_MODES = ["timeline"/* , "datewise" */, "weekly", "monthly", "calendar"] as const;
+const VIEW_MODES = ["timeline", "weekly", "monthly", "calendar"] as const;
 type ViewMode = typeof VIEW_MODES[number];
+
+const CATEGORY_ICONS: Record<string, string> = {
+    Food: "🍔",
+    Transport: "🚗",
+    Rent: "🏠",
+    Entertainment: "🎬",
+    Bills: "🧾",
+    Health: "💊",
+    Shopping: "🛍️",
+    Other: "📦",
+};
 
 function startOfWeek(d: Date) {
     const date = new Date(d);
@@ -64,6 +62,7 @@ function startOfWeek(d: Date) {
     date.setHours(0, 0, 0, 0);
     return date;
 }
+
 function endOfWeek(d: Date) {
     const s = startOfWeek(d);
     const e = new Date(s);
@@ -71,18 +70,23 @@ function endOfWeek(d: Date) {
     e.setHours(23, 59, 59, 999);
     return e;
 }
+
 function startOfMonth(d: Date) {
     return new Date(d.getFullYear(), d.getMonth(), 1, 0, 0, 0, 0);
 }
+
 function endOfMonth(d: Date) {
     return new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59, 999);
 }
+
 function formatShortDate(d: Date) {
     return d.toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
 }
+
 function monthLabel(d: Date) {
     return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
 }
+
 function toLocalISO(d: Date) {
     const yyyy = d.getFullYear();
     const mm = String(d.getMonth() + 1).padStart(2, "0");
@@ -90,11 +94,9 @@ function toLocalISO(d: Date) {
     return `${yyyy}-${mm}-${dd}`;
 }
 
-// helper: parse ISO/date inputs into local Date
 function parseToLocalDate(raw?: string | null, endOfDay = false): Date | null {
     if (!raw) return null;
     const s = String(raw);
-    // treat YYYY-MM-DD (no 'T', length <= 10) as local date
     if (s.length <= 10 && !s.includes("T")) {
         const [yStr, mStr, dStr] = s.split("-");
         const y = Number(yStr || 0);
@@ -105,18 +107,18 @@ function parseToLocalDate(raw?: string | null, endOfDay = false): Date | null {
             return new Date(y, m, d, 0, 0, 0, 0);
         }
     }
-    // fallback: let Date parse (may be an ISO with time)
     const parsed = new Date(s);
     return isFinite(parsed.getTime()) ? parsed : null;
 }
 
 export default function ExpensesScreen() {
-    const nav: any = useNavigation(); // try react-navigation first
+    const nav: any = useNavigation();
     const route: any = useRoute?.() ?? {};
-    const searchParams = useSearchParams?.() ?? {};
+    const searchParams = useLocalSearchParams?.() ?? {};
     const { user, loading: authLoading } = useAuth();
-    const [loading, setLoading] = useState(true);
-    const [expenses, setExpenses] = useState<Expense[]>([]);
+    const { expenses, loading } = useExpenses();
+    const { theme, mode } = useTheme();
+
     const [viewMode, setViewMode] = useState<ViewMode>("timeline");
     const [filterOpen, setFilterOpen] = useState(false);
     const [filters, setFilters] = useState({
@@ -128,7 +130,7 @@ export default function ExpensesScreen() {
         search: "",
         type: "",
     });
-    // picker state for filter From/To (sequential date -> time)
+
     const [fromTemp, setFromTemp] = useState<Date | null>(null);
     const [toTemp, setToTemp] = useState<Date | null>(null);
     const [fromPickerMode, setFromPickerMode] = useState<"date" | "time">("date");
@@ -136,7 +138,7 @@ export default function ExpensesScreen() {
     const [showFromPicker, setShowFromPicker] = useState(false);
     const [showToPicker, setShowToPicker] = useState(false);
 
-    // Apply incoming filters from route params or query params (when navigated from TrendsScreen / CategoryTagTrends)
+    // Apply incoming filters
     useEffect(() => {
         try {
             const navFilters = route?.params?.filters;
@@ -150,7 +152,7 @@ export default function ExpensesScreen() {
                 }));
                 return;
             }
-        } catch (e) { }
+        } catch (e) {}
 
         try {
             const qFrom = (searchParams as any)?.from;
@@ -170,69 +172,16 @@ export default function ExpensesScreen() {
                     category: category || s.category,
                 }));
             }
-        } catch (e) { }
+        } catch (e) {}
     }, [route?.params?.filters, (searchParams as any)?.from, (searchParams as any)?.to, (searchParams as any)?.tag, (searchParams as any)?.category]);
 
-    // detail modal
     const [selectedExpense, setSelectedExpense] = useState<Expense | null>(null);
 
-    // calendar state
     const today = new Date();
     const [calYear, setCalYear] = useState(today.getFullYear());
-    const [calMonth, setCalMonth] = useState(today.getMonth()); // 0-11
+    const [calMonth, setCalMonth] = useState(today.getMonth());
 
-    // subscribe to user's expenses collection
-    useEffect(() => {
-        if (!user?.email) {
-            setExpenses([]);
-            setLoading(false);
-            return;
-        }
-        setLoading(true);
-        const userKey = encodeURIComponent(user.email);
-        const userDocRef = doc(db, "users", userKey);
-        const colRef = collection(userDocRef, "expenses");
-        const q = query(colRef, orderBy("createdAt", "desc"));
-        const unsub = onSnapshot(
-            q,
-            (snap) => {
-                const list: Expense[] = snap.docs.map((d) => {
-                    const data = d.data() as any;
-                    const createdAt = data.createdAt;
-                    const dateField = data.date
-                        ? typeof data.date === "string"
-                            ? new Date(data.date)
-                            : createdAt?.toDate
-                                ? createdAt.toDate()
-                                : new Date(data.date)
-                        : createdAt?.toDate
-                            ? createdAt.toDate()
-                            : new Date();
-                    return {
-                        id: d.id,
-                        date: dateField,
-                        description: data.description || "",
-                        amount: typeof data.amount === "number" ? data.amount : parseFloat(data.amount || "0"),
-                        type: data.type || "debit",
-                        category: data.category,
-                        paymentMethod: data.paymentMethod,
-                        tags: data.tags || [],
-                        photoUri: data.photoUri || null,
-                        createdAt: data.createdAt,
-                    } as Expense;
-                });
-                setExpenses(list);
-                setLoading(false);
-            },
-            (err) => {
-                console.warn("expenses snapshot error", err);
-                setLoading(false);
-            }
-        );
-        return unsub;
-    }, [user?.email]);
-
-    // derived filtered list
+    // filtered list
     const filtered = useMemo(() => {
         const f = filters;
         return expenses.filter((e) => {
@@ -244,26 +193,19 @@ export default function ExpensesScreen() {
                 if (!`${e.description} ${e.category} ${e.tags?.join(" ")}`.toLowerCase().includes(s)) return false;
             }
             if (f.from) {
-                const fromDate = new Date(f.from);
-                if (isFinite(fromDate.getTime()) && e.date < fromDate) return false;
+                const fromDate = parseToLocalDate(f.from, false);
+                if (fromDate && e.date < fromDate) return false;
             }
             if (f.to) {
-                const toDate = new Date(f.to);
-                if (isFinite(toDate.getTime())) {
-                    // If caller provided a date-only string like YYYY-MM-DD (no "T"), treat it as end-of-day.
-                    // Otherwise assume f.to already has time and use it as-is.
-                    const raw = String(f.to || "");
-                    const isDateOnly = raw.length <= 10 && !raw.includes("T");
-                    const cap = isDateOnly ? new Date(toDate.getTime() + 24 * 3600 * 1000 - 1) : toDate;
-                    if (e.date > cap) return false;
-                }
+                const toDate = parseToLocalDate(f.to, true);
+                if (toDate && e.date > toDate) return false;
             }
             if (f.type && f.type !== "all" && (e.type || "debit") !== f.type) return false;
             return true;
         });
     }, [expenses, filters]);
 
-    // grouped by day for timeline
+    // grouped for timeline
     const sections = useMemo(() => {
         const map = new Map<string, Expense[]>();
         filtered.forEach((e) => {
@@ -271,10 +213,9 @@ export default function ExpensesScreen() {
             if (!map.has(key)) map.set(key, []);
             map.get(key)!.push(e);
         });
-        const arr = Array.from(map.entries())
+        return Array.from(map.entries())
             .map(([title, data]) => ({ title, data: data.sort((a, b) => b.date.getTime() - a.date.getTime()) }))
             .sort((a, b) => new Date(b.title).getTime() - new Date(a.title).getTime());
-        return arr;
     }, [filtered]);
 
     // monthly aggregates
@@ -319,49 +260,10 @@ export default function ExpensesScreen() {
     function clearFilters() {
         setFilters({ category: "", paymentMethod: "", tag: "", from: "", to: "", search: "", type: "" });
     }
-    // human friendly summary of active filters
-    const filterSummary = useMemo(() => {
-        const parts: string[] = [];
-        if (filters.search) parts.push(`Description: ${filters.search}`);
-        if (filters.category) parts.push(`Category: ${filters.category}`);
-        if (filters.paymentMethod) parts.push(`Payment: ${filters.paymentMethod}`);
-        if (filters.tag) parts.push(`Tag: ${filters.tag}`);
 
-        if (filters.from) {
-            try {
-                const fd = parseToLocalDate(filters.from);
-                if (fd) parts.push(`From: ${fd.toLocaleString()}`);
-            } catch { }
-        }
-        if (filters.to) {
-            try {
-                // Show local end-of-day for display (23:59)
-                const td = parseToLocalDate(filters.to, true);
-                if (td) parts.push(`To: ${td.toLocaleString()}`);
-            } catch { }
-        }
-        if (filters.type) parts.push(`Type: ${filters.type}`);
-        return parts.join(" • ");
+    const hasActiveFilters = useMemo(() => {
+        return Boolean(filters.search || filters.category || filters.paymentMethod || filters.tag || filters.from || filters.to || filters.type);
     }, [filters]);
-
-    if (authLoading || loading) {
-        return (
-            <SafeAreaView style={[styles.safe, styles.center]}>
-                <ActivityIndicator size="large" color="#06b6d4" />
-            </SafeAreaView>
-        );
-    }
-
-    if (!user) {
-        return (
-            <SafeAreaView style={[styles.safe, styles.center]}>
-                <Text style={styles.emptyTitle}>Not signed in</Text>
-                <TouchableOpacity style={[styles.primaryBtn, { marginTop: 12 }]} onPress={() => router.push("/SignInScreen")}>
-                    <Text style={styles.primaryBtnText}>Sign in</Text>
-                </TouchableOpacity>
-            </SafeAreaView>
-        );
-    }
 
     // calendar helpers
     function prevMonth() {
@@ -388,10 +290,9 @@ export default function ExpensesScreen() {
         const dt = new Date(calYear, calMonth, day);
         const localDate = toLocalISO(dt);
         setFilters((s) => ({ ...s, from: localDate, to: localDate }));
-        setViewMode("datewise");
+        setViewMode("timeline");
     }
 
-    // Edit -> open AddExpense screen with prefilled data (include id so AddExpense can update)
     function onEditExpense(exp: Expense) {
         const prefill = {
             id: exp.id,
@@ -404,51 +305,45 @@ export default function ExpensesScreen() {
             tags: exp.tags || [],
             photoUri: exp.photoUri || null,
         };
-        // Try react-navigation first (passes prefill as object)
         try {
             if (nav && typeof nav.navigate === "function") {
                 nav.navigate("AddExpenseScreen", { prefill });
                 setSelectedExpense(null);
                 return;
             }
-        } catch (e) {
-            console.warn("nav.navigate failed, falling back to router", e);
-        }
+        } catch (e) {}
 
-        // Fallback: expo-router push with encoded prefill (string query)
         try {
             const encoded = encodeURIComponent(JSON.stringify(prefill));
-            router.push(`/AddExpenseScreen?prefill=${encoded}`);
+            router.push(`/AddExpenseScreen?prefill=${encoded}` as any);
             setSelectedExpense(null);
         } catch (e) {
             console.warn("router.push failed", e);
         }
     }
 
-    // Delete with confirmation
     async function onDeleteExpense(exp: Expense) {
         if (!user?.email) return;
-        Alert.alert("Delete expense", "Are you sure you want to delete this expense?", [
+        Alert.alert("Delete Transaction", "Are you sure you want to delete this record? This action cannot be undone.", [
             { text: "Cancel", style: "cancel" },
             {
                 text: "Delete",
                 style: "destructive",
                 onPress: async () => {
                     try {
-                        const userKey = encodeURIComponent(user.email);
+                        const userKey = encodeURIComponent(user.email!);
                         const expRef = doc(db, "users", userKey, "expenses", exp.id);
                         await deleteDoc(expRef);
                         setSelectedExpense(null);
                     } catch (err) {
                         console.warn("delete expense failed", err);
-                        Alert.alert("Error", "Failed to delete expense");
+                        Alert.alert("Error", "Failed to delete transaction");
                     }
                 },
             },
         ]);
     }
 
-    // Export to CSV logic
     const handleExport = async (data: Expense[], label: string) => {
         if (data.length === 0) {
             Alert.alert("No Data", "There are no expenses to export.");
@@ -456,7 +351,6 @@ export default function ExpensesScreen() {
         }
 
         try {
-            // Headers: Date, Description, Amount, Type, Category, Payment Method, Tags
             const headers = ["Date", "Description", "Amount", "Type", "Category", "Payment Method", "Tags"];
             const rows = data.map((e) => {
                 const dateStr = e.date instanceof Date ? e.date.toISOString() : new Date(e.date).toISOString();
@@ -464,15 +358,7 @@ export default function ExpensesScreen() {
                 const catStr = `"${(e.category || "").replace(/"/g, '""')}"`;
                 const payStr = `"${(e.paymentMethod || "").replace(/"/g, '""')}"`;
                 const tagsStr = `"${(e.tags || []).join(", ").replace(/"/g, '""')}"`;
-                return [
-                    dateStr,
-                    descStr,
-                    e.amount,
-                    e.type || "debit",
-                    catStr,
-                    payStr,
-                    tagsStr
-                ];
+                return [dateStr, descStr, e.amount, e.type || "debit", catStr, payStr, tagsStr];
             });
 
             const csvContent = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
@@ -494,122 +380,206 @@ export default function ExpensesScreen() {
 
     const triggerExportOptions = () => {
         Alert.alert(
-            "Export Expenses",
-            "Choose which expenses you want to export as a CSV sheet (fully compatible with Excel/Sheets):",
+            "Export Transactions",
+            "Choose which transactions to export as CSV (compatible with Excel & Sheets):",
             [
                 {
-                    text: `Export Current View (${filtered.length})`,
+                    text: `Current View (${filtered.length})`,
                     onPress: () => handleExport(filtered, "Filtered View"),
                 },
                 {
-                    text: `Export All (${expenses.length})`,
+                    text: `All Transactions (${expenses.length})`,
                     onPress: () => handleExport(expenses, "All Expenses"),
                 },
-                {
-                    text: "Cancel",
-                    style: "cancel",
-                },
+                { text: "Cancel", style: "cancel" },
             ]
         );
     };
 
+    if (authLoading || loading) {
+        return (
+            <SafeAreaView style={[styles.safe, styles.center, { backgroundColor: theme.colors.background }]}>
+                <ActivityIndicator size="large" color={theme.colors.primary} />
+            </SafeAreaView>
+        );
+    }
+
+    if (!user) {
+        return (
+            <SafeAreaView style={[styles.safe, styles.center, { backgroundColor: theme.colors.background }]}>
+                <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>Sign in Required</Text>
+                <TouchableOpacity
+                    style={[styles.primaryBtn, { marginTop: 12, backgroundColor: theme.colors.primary }]}
+                    onPress={() => router.push("/SignInScreen")}
+                >
+                    <Text style={styles.primaryBtnText}>Sign In</Text>
+                </TouchableOpacity>
+            </SafeAreaView>
+        );
+    }
+
     return (
-        <SafeAreaView style={styles.safe}>
-            <View style={styles.header}>
-                <Text style={styles.title}>Expenses</Text>
-                <View style={styles.headerRight}>
-                    <TouchableOpacity style={styles.pill} onPress={() => setFilterOpen(true)}>
-                        <Text style={styles.pillText}>⚙️ Filters</Text>
+        <SafeAreaView edges={["top"]} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
+            {/* Header */}
+            <View style={[styles.headerBar, { borderBottomColor: theme.colors.cardBorder }]}>
+                <TouchableOpacity
+                    onPress={() => router.back()}
+                    activeOpacity={0.7}
+                    style={[styles.navBtn, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
+                >
+                    <IconChevronBack size={18} color={theme.colors.text} />
+                </TouchableOpacity>
+
+                <View style={styles.headerTitleWrap}>
+                    <Text style={[styles.headerTitle, { color: theme.colors.text }]}>Transactions</Text>
+                    <Text style={[styles.headerSubtitle, { color: theme.colors.muted }]}>
+                        {filtered.length} {filtered.length === 1 ? "entry" : "entries"}
+                    </Text>
+                </View>
+
+                <View style={styles.headerRightActions}>
+                    <TouchableOpacity
+                        onPress={() => setFilterOpen(true)}
+                        activeOpacity={0.7}
+                        style={[
+                            styles.navBtn,
+                            { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder },
+                            hasActiveFilters && { borderColor: theme.colors.primary, backgroundColor: theme.colors.primaryGlow },
+                        ]}
+                    >
+                        <IconFilter size={18} color={hasActiveFilters ? theme.colors.primary : theme.colors.textSecondary} />
+                        {hasActiveFilters && <View style={[styles.filterBadgeDot, { backgroundColor: theme.colors.primary }]} />}
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                        onPress={triggerExportOptions}
+                        activeOpacity={0.7}
+                        style={[styles.navBtn, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
+                    >
+                        <IconDownload size={18} color={theme.colors.textSecondary} />
                     </TouchableOpacity>
                 </View>
-                {/* Active filters summary */}
-                {filterSummary ? <Text style={{ color: "#6b7280", marginTop: 10 }}>Applied filters: {filterSummary}</Text> : null}
             </View>
 
-            <View style={styles.viewModeRow}>
-                {VIEW_MODES.map((m) => (
-                    <TouchableOpacity
-                        key={m}
-                        onPress={() => setViewMode(m)}
-                        style={[styles.modeBtn, viewMode === m && styles.modeBtnActive]}
-                    >
-                        <Text style={[styles.modeText, viewMode === m && styles.modeTextActive]}>{m.toUpperCase()}</Text>
-                    </TouchableOpacity>
-                ))}
+            {/* Segmented View Mode Control */}
+            <View style={[styles.segmentedContainer, { backgroundColor: theme.colors.surfaceElevated }]}>
+                {VIEW_MODES.map((m) => {
+                    const active = viewMode === m;
+                    return (
+                        <TouchableOpacity
+                            key={m}
+                            onPress={() => setViewMode(m)}
+                            activeOpacity={0.8}
+                            style={[
+                                styles.segmentItem,
+                                active && [styles.segmentItemActive, { backgroundColor: theme.colors.surface, shadowColor: "#000" }],
+                            ]}
+                        >
+                            <Text
+                                style={[
+                                    styles.segmentText,
+                                    { color: active ? theme.colors.text : theme.colors.muted },
+                                    active && { fontWeight: "800" },
+                                ]}
+                            >
+                                {m.charAt(0).toUpperCase() + m.slice(1)}
+                            </Text>
+                        </TouchableOpacity>
+                    );
+                })}
             </View>
 
-            <View style={styles.content}>
+            {/* Active Filters Pill Bar */}
+            {hasActiveFilters && (
+                <View style={styles.filterPillRow}>
+                    <View style={[styles.activeFilterPill, { backgroundColor: theme.colors.surface, borderColor: theme.colors.primary }]}>
+                        <Text style={[styles.activeFilterPillText, { color: theme.colors.primary }]} numberOfLines={1}>
+                            Filtered view active
+                        </Text>
+                        <TouchableOpacity onPress={clearFilters} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                            <IconClose size={14} color={theme.colors.primary} />
+                        </TouchableOpacity>
+                    </View>
+                </View>
+            )}
+
+            {/* View Content */}
+            <View style={styles.contentWrap}>
                 {viewMode === "timeline" && (
                     <SectionList
                         sections={sections}
                         keyExtractor={(item) => item.id}
+                        showsVerticalScrollIndicator={false}
+                        ListEmptyComponent={
+                            <View style={[styles.emptyBox, { borderColor: theme.colors.cardBorder }]}>
+                                <Text style={styles.emptyIcon}>📂</Text>
+                                <Text style={[styles.emptyMsg, { color: theme.colors.text }]}>No transactions found</Text>
+                                <Text style={[styles.emptyHint, { color: theme.colors.muted }]}>
+                                    Try adjusting your filters or add a new transaction.
+                                </Text>
+                            </View>
+                        }
                         renderSectionHeader={({ section: { title } }) => (
                             <View style={styles.sectionHeader}>
-                                <Text style={styles.sectionHeaderText}>{title}</Text>
+                                <Text style={[styles.sectionHeaderText, { color: theme.colors.muted }]}>
+                                    {title}
+                                </Text>
                             </View>
                         )}
                         renderItem={({ item }) => {
                             const isCredit = item.type === "credit";
-                            return (
-                                <TouchableOpacity onPress={() => setSelectedExpense(item)}>
-                                    <View style={styles.rowCard}>
-                                        <View style={styles.rowLeft}>
-                                            <Text style={[styles.amount, isCredit ? styles.amountCredit : styles.amountDebit]}>
-                                                {isCredit ? "+" : "-"}₹{formatIndianCurrency(item.amount, 2)}
-                                            </Text>
-                                            <Text style={styles.small}>{item.category}</Text>
-                                        </View>
-                                        <View style={styles.rowRight}>
-                                            <Text style={styles.desc}>{item.description}</Text>
-                                            <Text style={styles.muted}>
-                                                {item.date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} • {item.tags?.join(", ")}
-                                            </Text>
-                                        </View>
-                                    </View>
-                                </TouchableOpacity>
-                            );
-                        }}
-                        ItemSeparatorComponent={() => <View style={{ height: 8 }} />}
-                        contentContainerStyle={{ paddingBottom: 80 }}
-                    />
-                )}
+                            const emoji = CATEGORY_ICONS[item.category || "Other"] || "💸";
 
-                {viewMode === "datewise" && (
-                    <FlatList
-                        data={[...filtered].sort((a, b) => b.date.getTime() - a.date.getTime())}
-                        keyExtractor={(i) => i.id}
-                        renderItem={({ item }) => {
-                            const isCredit = item.type === "credit";
                             return (
-                                <TouchableOpacity onPress={() => setSelectedExpense(item)}>
-                                    <View style={styles.rowCard}>
-                                        <View style={styles.rowLeft}>
-                                            <Text style={[styles.amount, isCredit ? styles.amountCredit : styles.amountDebit]}>
-                                                {isCredit ? "+" : "-"}₹{formatIndianCurrency(item.amount, 2)}
+                                <TouchableOpacity
+                                    activeOpacity={0.75}
+                                    onPress={() => setSelectedExpense(item)}
+                                    style={[styles.itemCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
+                                >
+                                    <View style={[styles.catCircle, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                        <Text style={{ fontSize: 20 }}>{emoji}</Text>
+                                    </View>
+
+                                    <View style={styles.itemMain}>
+                                        <Text style={[styles.itemTitle, { color: theme.colors.text }]} numberOfLines={1}>
+                                            {item.description}
+                                        </Text>
+                                        <Text style={[styles.itemSub, { color: theme.colors.muted }]}>
+                                            {item.category || "Other"} • {item.date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                                        </Text>
+                                    </View>
+
+                                    <View style={styles.itemRight}>
+                                        <Text
+                                            style={[
+                                                styles.itemAmount,
+                                                { color: isCredit ? theme.colors.emerald : theme.colors.rose },
+                                            ]}
+                                        >
+                                            {isCredit ? "+" : "-"}₹{formatIndianCurrency(item.amount, 2)}
+                                        </Text>
+                                        {item.paymentMethod ? (
+                                            <Text style={[styles.itemPayBadge, { color: theme.colors.muted }]}>
+                                                {item.paymentMethod}
                                             </Text>
-                                            <Text style={styles.small}>{item.date.toDateString()}</Text>
-                                        </View>
-                                        <View style={styles.rowRight}>
-                                            <Text style={styles.desc}>{item.description}</Text>
-                                            <Text style={styles.muted}>{item.category} • {item.tags?.join(", ")}</Text>
-                                        </View>
+                                        ) : null}
                                     </View>
                                 </TouchableOpacity>
                             );
                         }}
-                        ItemSeparatorComponent={() => <View style={{ height: 8 }} />}
-                        contentContainerStyle={{ paddingBottom: 80 }}
+                        contentContainerStyle={{ paddingBottom: 100, paddingHorizontal: 16 }}
                     />
                 )}
 
                 {viewMode === "monthly" && (
-                    <ScrollView contentContainerStyle={{ paddingBottom: 120 }}>
+                    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: 16, paddingBottom: 100 }}>
                         {monthly.map((m) => {
                             const start = startOfMonth(m.monthDate);
                             const end = endOfMonth(m.monthDate);
                             const startISO = toLocalISO(start);
                             const endISO = toLocalISO(end);
                             const net = m.totalCredits - m.totalDebits;
+
                             return (
                                 <TouchableOpacity
                                     key={m.key}
@@ -618,28 +588,62 @@ export default function ExpensesScreen() {
                                         setFilters((s) => ({ ...s, from: startISO, to: endISO }));
                                         setViewMode("timeline");
                                     }}
+                                    style={[styles.aggregateCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
                                 >
-                                    <View style={styles.aggregateCard}>
-                                        <Text style={styles.aggregateTitle}>{monthLabel(m.monthDate)}</Text>
-                                        <Text style={styles.aggregateRange}>{formatShortDate(start)} - {formatShortDate(end)}</Text>
-                                        <View style={styles.aggValuesRow}>
-                                            <Text style={styles.aggDebitText}>Debited: ₹{formatIndianCurrency(m.totalDebits, 2)}</Text>
-                                            <Text style={styles.aggCreditText}>Credited: ₹{formatIndianCurrency(m.totalCredits, 2)}</Text>
+                                    <View style={styles.aggHeader}>
+                                        <View>
+                                            <Text style={[styles.aggTitle, { color: theme.colors.text }]}>
+                                                {monthLabel(m.monthDate)}
+                                            </Text>
+                                            <Text style={[styles.aggSub, { color: theme.colors.muted }]}>
+                                                {formatShortDate(start)} – {formatShortDate(end)}
+                                            </Text>
                                         </View>
-                                        <Text style={[styles.aggregateAmount, net >= 0 ? styles.aggNetPositive : styles.aggNetNegative]}>
-                                            Net: {net >= 0 ? "+" : "-"}₹{formatIndianCurrency(Math.abs(net), 2)}
+                                        <IconChevronRight size={18} color={theme.colors.muted} />
+                                    </View>
+
+                                    <View style={[styles.aggBreakdown, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                                        <View style={styles.aggStat}>
+                                            <Text style={[styles.aggStatLabel, { color: theme.colors.rose }]}>Debited</Text>
+                                            <Text style={[styles.aggStatVal, { color: theme.colors.rose }]}>
+                                                -₹{formatIndianCurrency(m.totalDebits, 0)}
+                                            </Text>
+                                        </View>
+                                        <View style={[styles.aggStatDivider, { backgroundColor: theme.colors.cardBorder }]} />
+                                        <View style={styles.aggStat}>
+                                            <Text style={[styles.aggStatLabel, { color: theme.colors.emerald }]}>Credited</Text>
+                                            <Text style={[styles.aggStatVal, { color: theme.colors.emerald }]}>
+                                                +₹{formatIndianCurrency(m.totalCredits, 0)}
+                                            </Text>
+                                        </View>
+                                    </View>
+
+                                    <View style={styles.aggFooter}>
+                                        <Text style={[styles.aggCount, { color: theme.colors.muted }]}>
+                                            {m.count} {m.count === 1 ? "transaction" : "transactions"}
                                         </Text>
-                                        <Text style={styles.muted}>{m.count} items — tap to view</Text>
+                                        <Text
+                                            style={[
+                                                styles.aggNet,
+                                                { color: net >= 0 ? theme.colors.emerald : theme.colors.rose },
+                                            ]}
+                                        >
+                                            Net: {net >= 0 ? "+" : "-"}₹{formatIndianCurrency(Math.abs(net), 0)}
+                                        </Text>
                                     </View>
                                 </TouchableOpacity>
                             );
                         })}
-                        {monthly.length === 0 && <Text style={styles.emptyText}>No data for monthly view, clear filters to see all results!</Text>}
+                        {monthly.length === 0 && (
+                            <Text style={[styles.emptyMsg, { color: theme.colors.muted, textAlign: "center", marginTop: 40 }]}>
+                                No monthly aggregate data available.
+                            </Text>
+                        )}
                     </ScrollView>
                 )}
 
                 {viewMode === "weekly" && (
-                    <ScrollView contentContainerStyle={{ paddingBottom: 120 }}>
+                    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: 16, paddingBottom: 100 }}>
                         {weekly.map((w) => {
                             const net = w.totalCredits - w.totalDebits;
                             return (
@@ -652,81 +656,183 @@ export default function ExpensesScreen() {
                                         setFilters((s) => ({ ...s, from: startISO, to: endISO }));
                                         setViewMode("timeline");
                                     }}
+                                    style={[styles.aggregateCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
                                 >
-                                    <View style={styles.aggregateCard}>
-                                        <Text style={styles.aggregateTitle}>{formatShortDate(w.start)} — {formatShortDate(w.end)}</Text>
-                                        <View style={styles.aggValuesRow}>
-                                            <Text style={styles.aggDebitText}>Debited: ₹{formatIndianCurrency(w.totalDebits, 2)}</Text>
-                                            <Text style={styles.aggCreditText}>Credited: ₹{formatIndianCurrency(w.totalCredits, 2)}</Text>
+                                    <View style={styles.aggHeader}>
+                                        <View>
+                                            <Text style={[styles.aggTitle, { color: theme.colors.text }]}>
+                                                {formatShortDate(w.start)} – {formatShortDate(w.end)}
+                                            </Text>
+                                            <Text style={[styles.aggSub, { color: theme.colors.muted }]}>
+                                                {w.count} transactions
+                                            </Text>
                                         </View>
-                                        <Text style={[styles.aggregateAmount, net >= 0 ? styles.aggNetPositive : styles.aggNetNegative]}>
-                                            Net: {net >= 0 ? "+" : "-"}₹{formatIndianCurrency(Math.abs(net), 2)}
+                                        <IconChevronRight size={18} color={theme.colors.muted} />
+                                    </View>
+
+                                    <View style={[styles.aggBreakdown, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                                        <View style={styles.aggStat}>
+                                            <Text style={[styles.aggStatLabel, { color: theme.colors.rose }]}>Debited</Text>
+                                            <Text style={[styles.aggStatVal, { color: theme.colors.rose }]}>
+                                                -₹{formatIndianCurrency(w.totalDebits, 0)}
+                                            </Text>
+                                        </View>
+                                        <View style={[styles.aggStatDivider, { backgroundColor: theme.colors.cardBorder }]} />
+                                        <View style={styles.aggStat}>
+                                            <Text style={[styles.aggStatLabel, { color: theme.colors.emerald }]}>Credited</Text>
+                                            <Text style={[styles.aggStatVal, { color: theme.colors.emerald }]}>
+                                                +₹{formatIndianCurrency(w.totalCredits, 0)}
+                                            </Text>
+                                        </View>
+                                    </View>
+
+                                    <View style={styles.aggFooter}>
+                                        <Text style={[styles.aggCount, { color: theme.colors.muted }]}>Tap to view timeline</Text>
+                                        <Text
+                                            style={[
+                                                styles.aggNet,
+                                                { color: net >= 0 ? theme.colors.emerald : theme.colors.rose },
+                                            ]}
+                                        >
+                                            Net: {net >= 0 ? "+" : "-"}₹{formatIndianCurrency(Math.abs(net), 0)}
                                         </Text>
-                                        <Text style={styles.muted}>{w.count} items — tap to view</Text>
                                     </View>
                                 </TouchableOpacity>
                             );
                         })}
-                        {weekly.length === 0 && <Text style={styles.emptyText}>No data for weekly view, clear filters to see all results!</Text>}
+                        {weekly.length === 0 && (
+                            <Text style={[styles.emptyMsg, { color: theme.colors.muted, textAlign: "center", marginTop: 40 }]}>
+                                No weekly data available.
+                            </Text>
+                        )}
                     </ScrollView>
                 )}
 
                 {viewMode === "calendar" && (
-                    <ScrollView contentContainerStyle={{ paddingBottom: 120 }}>
-                        <View style={styles.calendarHeader}>
-                            <TouchableOpacity onPress={prevMonth} style={styles.navBtn}><Text style={styles.navText}>◀</Text></TouchableOpacity>
-                            <Text style={styles.calendarTitle}>{monthLabel(new Date(calYear, calMonth, 1))}</Text>
-                            <TouchableOpacity onPress={nextMonth} style={styles.navBtn}><Text style={styles.navText}>▶</Text></TouchableOpacity>
+                    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: 16, paddingBottom: 100 }}>
+                        <View style={[styles.calendarPanel, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                            <View style={styles.calMonthNav}>
+                                <TouchableOpacity onPress={prevMonth} style={[styles.calNavBtn, { backgroundColor: theme.colors.surface }]}>
+                                    <IconChevronBack size={16} color={theme.colors.text} />
+                                </TouchableOpacity>
+                                <Text style={[styles.calMonthLabel, { color: theme.colors.text }]}>
+                                    {monthLabel(new Date(calYear, calMonth, 1))}
+                                </Text>
+                                <TouchableOpacity onPress={nextMonth} style={[styles.calNavBtn, { backgroundColor: theme.colors.surface }]}>
+                                    <IconChevronRight size={16} color={theme.colors.text} />
+                                </TouchableOpacity>
+                            </View>
+
+                            <Text style={[styles.calHint, { color: theme.colors.muted }]}>
+                                Tap any active date to view entries for that day
+                            </Text>
+
+                            {renderCalendarGrid(calYear, calMonth, filtered)}
                         </View>
-                        <Text style={styles.hint}>Tap a date to view that day&apos;s expenses</Text>
-                        {renderCalendarGrid(calYear, calMonth, filtered)}
                     </ScrollView>
                 )}
             </View>
 
+            {/* Filter Bottom Sheet Modal */}
             <Modal visible={filterOpen} animationType="slide" transparent onRequestClose={() => setFilterOpen(false)}>
                 <TouchableWithoutFeedback onPress={() => setFilterOpen(false)}>
                     <View style={styles.modalBackdrop}>
                         <TouchableWithoutFeedback>
-                            <View style={styles.modalCard}>
-                                <Text style={styles.modalTitle}>Filters</Text>
-
-                                <Text style={styles.fieldLabel}>Entry Type</Text>
-                                <View style={styles.typeSelectorRow}>
-                                    {["all", "debit", "credit"].map((t) => (
-                                        <TouchableOpacity
-                                            key={t}
-                                            onPress={() => setFilters((s) => ({ ...s, type: t === "all" ? "" : t }))}
-                                            style={[
-                                                styles.typeFilterBtn,
-                                                (filters.type || "all") === (t === "all" ? "" : t) ? styles.typeFilterBtnActive : styles.typeFilterBtnInactive
-                                            ]}
-                                        >
-                                            <Text style={[styles.typeFilterText, (filters.type || "all") === (t === "all" ? "" : t) && styles.typeFilterTextActive]}>
-                                                {t.toUpperCase()}
-                                            </Text>
-                                        </TouchableOpacity>
-                                    ))}
+                            <View style={[styles.sheetCard, { backgroundColor: theme.colors.card }]}>
+                                <View style={styles.sheetHandle} />
+                                <View style={styles.sheetHeader}>
+                                    <Text style={[styles.sheetTitle, { color: theme.colors.text }]}>Filter Transactions</Text>
+                                    <TouchableOpacity onPress={clearFilters}>
+                                        <Text style={[styles.clearBtnText, { color: theme.colors.primary }]}>Reset</Text>
+                                    </TouchableOpacity>
                                 </View>
 
-                                <TextInput placeholder="Search description" style={styles.input} value={filters.search} onChangeText={(t) => setFilters((s) => ({ ...s, search: t }))} />
-                                <TextInput placeholder="Category (exact)" style={styles.input} value={filters.category} onChangeText={(t) => setFilters((s) => ({ ...s, category: t }))} />
-                                <TextInput placeholder="Payment method" style={styles.input} value={filters.paymentMethod} onChangeText={(t) => setFilters((s) => ({ ...s, paymentMethod: t }))} />
-                                <TextInput placeholder="Tag (single)" style={styles.input} value={filters.tag} onChangeText={(t) => setFilters((s) => ({ ...s, tag: t }))} />
+                                {/* Entry Type Selector */}
+                                <Text style={[styles.inputLabel, { color: theme.colors.muted }]}>TYPE</Text>
+                                <View style={[styles.typeSegment, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                    {[
+                                        { key: "all", label: "All" },
+                                        { key: "debit", label: "Debit" },
+                                        { key: "credit", label: "Credit" },
+                                    ].map((t) => {
+                                        const active = (filters.type || "all") === t.key;
+                                        return (
+                                            <TouchableOpacity
+                                                key={t.key}
+                                                onPress={() => setFilters((s) => ({ ...s, type: t.key === "all" ? "" : t.key }))}
+                                                style={[
+                                                    styles.typeSegmentItem,
+                                                    active && { backgroundColor: theme.colors.primary },
+                                                ]}
+                                            >
+                                                <Text style={[styles.typeSegmentText, { color: active ? "#FFFFFF" : theme.colors.muted }]}>
+                                                    {t.label}
+                                                </Text>
+                                            </TouchableOpacity>
+                                        );
+                                    })}
+                                </View>
 
-                                {/* From picker */}
-                                <TouchableOpacity style={styles.input} onPress={() => { setFromPickerMode("date"); setShowFromPicker(true); }}>
-                                    <Text style={{ color: filters.from ? "#111827" : "#9ca3af" }}>{filters.from ? (parseToLocalDate(filters.from)?.toLocaleString() ?? "Invalid date") : "From (date & time)"}</Text>
-                                </TouchableOpacity>
+                                <Text style={[styles.inputLabel, { color: theme.colors.muted }]}>SEARCH KEYWORDS</Text>
+                                <TextInput
+                                    placeholder="Search description, tag or note"
+                                    placeholderTextColor={theme.colors.muted}
+                                    style={[styles.inputField, { backgroundColor: theme.colors.surface, color: theme.colors.text, borderColor: theme.colors.cardBorder }]}
+                                    value={filters.search}
+                                    onChangeText={(t) => setFilters((s) => ({ ...s, search: t }))}
+                                />
 
-                                {/* To picker */}
-                                <TouchableOpacity style={styles.input} onPress={() => { setToPickerMode("date"); setShowToPicker(true); }}>
-                                    <Text style={{ color: filters.to ? "#111827" : "#9ca3af" }}>
-                                        {filters.to ? (parseToLocalDate(filters.to, true)?.toLocaleString() ?? "Invalid date") : "To (date & time)"}
-                                    </Text>
-                                </TouchableOpacity>
+                                <View style={{ flexDirection: "row", gap: 10 }}>
+                                    <View style={{ flex: 1 }}>
+                                        <Text style={[styles.inputLabel, { color: theme.colors.muted }]}>CATEGORY</Text>
+                                        <TextInput
+                                            placeholder="Food, Rent..."
+                                            placeholderTextColor={theme.colors.muted}
+                                            style={[styles.inputField, { backgroundColor: theme.colors.surface, color: theme.colors.text, borderColor: theme.colors.cardBorder }]}
+                                            value={filters.category}
+                                            onChangeText={(t) => setFilters((s) => ({ ...s, category: t }))}
+                                        />
+                                    </View>
+                                    <View style={{ flex: 1 }}>
+                                        <Text style={[styles.inputLabel, { color: theme.colors.muted }]}>TAG</Text>
+                                        <TextInput
+                                            placeholder="work, personal..."
+                                            placeholderTextColor={theme.colors.muted}
+                                            style={[styles.inputField, { backgroundColor: theme.colors.surface, color: theme.colors.text, borderColor: theme.colors.cardBorder }]}
+                                            value={filters.tag}
+                                            onChangeText={(t) => setFilters((s) => ({ ...s, tag: t }))}
+                                        />
+                                    </View>
+                                </View>
 
-                                {/* DateTimePicker instances (sequential date -> time) */}
+                                {/* Date range pickers */}
+                                <Text style={[styles.inputLabel, { color: theme.colors.muted }]}>DATE RANGE</Text>
+                                <View style={{ flexDirection: "row", gap: 10 }}>
+                                    <TouchableOpacity
+                                        style={[styles.inputField, { flex: 1, backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder, justifyContent: "center" }]}
+                                        onPress={() => {
+                                            setFromPickerMode("date");
+                                            setShowFromPicker(true);
+                                        }}
+                                    >
+                                        <Text style={{ color: filters.from ? theme.colors.text : theme.colors.muted, fontSize: 13 }}>
+                                            {filters.from ? (parseToLocalDate(filters.from)?.toLocaleDateString() ?? "From") : "From Date"}
+                                        </Text>
+                                    </TouchableOpacity>
+
+                                    <TouchableOpacity
+                                        style={[styles.inputField, { flex: 1, backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder, justifyContent: "center" }]}
+                                        onPress={() => {
+                                            setToPickerMode("date");
+                                            setShowToPicker(true);
+                                        }}
+                                    >
+                                        <Text style={{ color: filters.to ? theme.colors.text : theme.colors.muted, fontSize: 13 }}>
+                                            {filters.to ? (parseToLocalDate(filters.to, true)?.toLocaleDateString() ?? "To") : "To Date"}
+                                        </Text>
+                                    </TouchableOpacity>
+                                </View>
+
                                 {showFromPicker && (
                                     <DateTimePicker
                                         value={fromTemp ?? parseToLocalDate(filters.from) ?? new Date()}
@@ -741,11 +847,9 @@ export default function ExpensesScreen() {
                                             const sel = selected || new Date();
                                             if (fromPickerMode === "date") {
                                                 setFromTemp(sel);
-                                                // open time picker next
                                                 setFromPickerMode("time");
                                                 setTimeout(() => setShowFromPicker(true), 50);
                                             } else {
-                                                // time chosen -> combine with fromTemp (or today) and set filter
                                                 const base = fromTemp ?? new Date();
                                                 base.setHours(sel.getHours(), sel.getMinutes(), 0, 0);
                                                 setFilters((s) => ({ ...s, from: base.toISOString() }));
@@ -785,74 +889,124 @@ export default function ExpensesScreen() {
                                     />
                                 )}
 
-                                {/* Active filters summary */}
-                                {filterSummary ? <Text style={{ color: "#6b7280", marginTop: 10 }}>{filterSummary}</Text> : null}
-
-                                <View style={{ flexDirection: "row", marginTop: 12 }}>
-                                    <TouchableOpacity style={[styles.primaryBtn, { flex: 1 }]} onPress={() => setFilterOpen(false)}>
-                                        <Text style={styles.primaryBtnText}>Apply</Text>
-                                    </TouchableOpacity>
-                                    <TouchableOpacity style={[styles.secondaryBtn, { marginLeft: 8 }]} onPress={() => { clearFilters(); }}>
-                                        <Text style={styles.secondaryBtnText}>Clear</Text>
-                                    </TouchableOpacity>
-                                </View>
+                                <TouchableOpacity
+                                    activeOpacity={0.85}
+                                    style={[styles.primaryBtn, { backgroundColor: theme.colors.primary, marginTop: 16 }]}
+                                    onPress={() => setFilterOpen(false)}
+                                >
+                                    <Text style={styles.primaryBtnText}>Apply Filters</Text>
+                                </TouchableOpacity>
                             </View>
                         </TouchableWithoutFeedback>
                     </View>
                 </TouchableWithoutFeedback>
             </Modal>
 
-            {/* expense detail modal */}
+            {/* Transaction Detail Bottom Sheet Modal */}
             <Modal visible={!!selectedExpense} transparent animationType="slide" onRequestClose={() => setSelectedExpense(null)}>
                 <TouchableWithoutFeedback onPress={() => setSelectedExpense(null)}>
                     <View style={styles.modalBackdrop}>
                         <TouchableWithoutFeedback>
-                            <View style={styles.detailCard}>
-                                <Text style={styles.modalTitle}>Expense details</Text>
+                            <View style={[styles.sheetCard, { backgroundColor: theme.colors.card }]}>
+                                <View style={styles.sheetHandle} />
                                 {selectedExpense && (
                                     <>
-                                        <Text style={[styles.detailAmount, selectedExpense.type === "credit" ? styles.amountCredit : styles.amountDebit]}>
-                                            {selectedExpense.type === "credit" ? "+" : "-"}₹{formatIndianCurrency(selectedExpense.amount, 2)}
-                                        </Text>
-                                        <Text style={styles.detailWhen}>
-                                            {selectedExpense.date.toLocaleString()} • {selectedExpense.type === "credit" ? "🟢 Credit (Income)" : "🔴 Debit (Expense)"}
-                                        </Text>
-                                        <Text style={styles.detailLabel}>Description</Text>
-                                        <Text style={styles.detailText}>{selectedExpense.description}</Text>
-
-                                        <View style={{ flexDirection: "row", marginTop: 8 }}>
-                                            <View style={{ flex: 1 }}>
-                                                <Text style={styles.detailLabel}>Category</Text>
-                                                <Text style={styles.detailText}>{selectedExpense.category || "—"}</Text>
+                                        <View style={styles.detailHeaderRow}>
+                                            <View style={[styles.catCircleLarge, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                                <Text style={{ fontSize: 26 }}>
+                                                    {CATEGORY_ICONS[selectedExpense.category || "Other"] || "💸"}
+                                                </Text>
                                             </View>
                                             <View style={{ flex: 1 }}>
-                                                <Text style={styles.detailLabel}>Payment</Text>
-                                                <Text style={styles.detailText}>{selectedExpense.paymentMethod || "—"}</Text>
+                                                <Text
+                                                    style={[
+                                                        styles.detailAmountBig,
+                                                        { color: selectedExpense.type === "credit" ? theme.colors.emerald : theme.colors.rose },
+                                                    ]}
+                                                >
+                                                    {selectedExpense.type === "credit" ? "+" : "-"}₹{formatIndianCurrency(selectedExpense.amount, 2)}
+                                                </Text>
+                                                <Text style={[styles.detailTypeLabel, { color: theme.colors.muted }]}>
+                                                    {selectedExpense.type === "credit" ? "🟢 Credit (Income)" : "🔴 Debit (Expense)"}
+                                                </Text>
                                             </View>
                                         </View>
 
-                                        <Text style={[styles.detailLabel, { marginTop: 8 }]}>Tags</Text>
-                                        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
-                                            {(selectedExpense.tags || []).map((t) => (
-                                                <View key={t} style={styles.tagChip}><Text style={styles.tagText}>{t}</Text></View>
-                                            ))}
+                                        <View style={[styles.detailInfoBox, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                                            <View style={styles.detailRow}>
+                                                <Text style={[styles.detailKey, { color: theme.colors.muted }]}>Description</Text>
+                                                <Text style={[styles.detailVal, { color: theme.colors.text }]}>
+                                                    {selectedExpense.description}
+                                                </Text>
+                                            </View>
+                                            <View style={[styles.detailDivider, { backgroundColor: theme.colors.cardBorder }]} />
+
+                                            <View style={styles.detailRow}>
+                                                <Text style={[styles.detailKey, { color: theme.colors.muted }]}>Date & Time</Text>
+                                                <Text style={[styles.detailVal, { color: theme.colors.text }]}>
+                                                    {selectedExpense.date.toLocaleString()}
+                                                </Text>
+                                            </View>
+                                            <View style={[styles.detailDivider, { backgroundColor: theme.colors.cardBorder }]} />
+
+                                            <View style={styles.detailRow}>
+                                                <Text style={[styles.detailKey, { color: theme.colors.muted }]}>Category</Text>
+                                                <Text style={[styles.detailVal, { color: theme.colors.text }]}>
+                                                    {selectedExpense.category || "Uncategorized"}
+                                                </Text>
+                                            </View>
+                                            {selectedExpense.paymentMethod ? (
+                                                <>
+                                                    <View style={[styles.detailDivider, { backgroundColor: theme.colors.cardBorder }]} />
+                                                    <View style={styles.detailRow}>
+                                                        <Text style={[styles.detailKey, { color: theme.colors.muted }]}>Payment Method</Text>
+                                                        <Text style={[styles.detailVal, { color: theme.colors.text }]}>
+                                                            {selectedExpense.paymentMethod}
+                                                        </Text>
+                                                    </View>
+                                                </>
+                                            ) : null}
                                         </View>
+
+                                        {/* Tags */}
+                                        {(selectedExpense.tags || []).length > 0 && (
+                                            <View style={styles.tagWrap}>
+                                                {(selectedExpense.tags || []).map((t) => (
+                                                    <View key={t} style={[styles.tagPill, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                                        <Text style={[styles.tagPillText, { color: theme.colors.textSecondary }]}>#{t}</Text>
+                                                    </View>
+                                                ))}
+                                            </View>
+                                        )}
 
                                         {selectedExpense.photoUri ? (
-                                            <Image source={{ uri: selectedExpense.photoUri }} style={styles.detailImage} />
+                                            <Image source={{ uri: selectedExpense.photoUri }} style={styles.receiptPhoto} />
                                         ) : null}
 
-                                        <View style={{ flexDirection: "row", marginTop: 12, justifyContent: "space-between" }}>
-                                            <TouchableOpacity style={[styles.primaryBtn, styles.editBtn]} onPress={() => onEditExpense(selectedExpense)}>
-                                                <Text style={styles.primaryBtnText}>Edit</Text>
+                                        {/* Action buttons */}
+                                        <View style={styles.detailActionsRow}>
+                                            <TouchableOpacity
+                                                activeOpacity={0.8}
+                                                style={[styles.actionBtnPrimary, { backgroundColor: theme.colors.primary }]}
+                                                onPress={() => onEditExpense(selectedExpense)}
+                                            >
+                                                <Text style={styles.actionBtnPrimaryText}>Edit</Text>
                                             </TouchableOpacity>
 
-                                            <TouchableOpacity style={[styles.secondaryBtn, styles.deleteBtn]} onPress={() => onDeleteExpense(selectedExpense)}>
-                                                <Text style={[styles.secondaryBtnText, { color: "#b91c1c" }]}>Delete</Text>
+                                            <TouchableOpacity
+                                                activeOpacity={0.8}
+                                                style={[styles.actionBtnDelete, { borderColor: theme.colors.danger + "40" }]}
+                                                onPress={() => onDeleteExpense(selectedExpense)}
+                                            >
+                                                <Text style={[styles.actionBtnDeleteText, { color: theme.colors.danger }]}>Delete</Text>
                                             </TouchableOpacity>
 
-                                            <TouchableOpacity style={[styles.primaryBtn, { backgroundColor: "#94a3b8", flex: 1, marginLeft: 8 }]} onPress={() => setSelectedExpense(null)}>
-                                                <Text style={styles.primaryBtnText}>Close</Text>
+                                            <TouchableOpacity
+                                                activeOpacity={0.8}
+                                                style={[styles.actionBtnClose, { backgroundColor: theme.colors.surfaceElevated }]}
+                                                onPress={() => setSelectedExpense(null)}
+                                            >
+                                                <Text style={[styles.actionBtnCloseText, { color: theme.colors.text }]}>Close</Text>
                                             </TouchableOpacity>
                                         </View>
                                     </>
@@ -862,21 +1016,14 @@ export default function ExpensesScreen() {
                     </View>
                 </TouchableWithoutFeedback>
             </Modal>
-
-            {/* Floating Action Button for Export */}
-            <TouchableOpacity style={styles.fab} onPress={triggerExportOptions} activeOpacity={0.85}>
-                <Text style={styles.fabText}>📥 Export</Text>
-            </TouchableOpacity>
         </SafeAreaView>
     );
 
-    // render calendar grid for given month/year
     function renderCalendarGrid(year: number, month: number, list: Expense[]) {
         const first = new Date(year, month, 1);
-        const startDay = (first.getDay() + 6) % 7; // Monday = 0
+        const startDay = (first.getDay() + 6) % 7;
         const daysInMonth = new Date(year, month + 1, 0).getDate();
 
-        // aggregate net totals for month
         const totals: Record<number, { debits: number; credits: number }> = {};
         list.forEach((e) => {
             if (e.date.getFullYear() === year && e.date.getMonth() === month) {
@@ -892,24 +1039,38 @@ export default function ExpensesScreen() {
 
         const cells: React.ReactNode[] = [];
 
-        // leading blanks
         for (let i = 0; i < startDay; i++) {
-            cells.push(
-                <View key={`b${i}`} style={styles.calendarCellEmpty} />
-            );
+            cells.push(<View key={`b${i}`} style={styles.calCellEmpty} />);
         }
 
-        // days
         for (let d = 1; d <= daysInMonth; d++) {
             const dayData = totals[d] || { debits: 0, credits: 0 };
             const net = dayData.credits - dayData.debits;
             const hasActivity = dayData.credits > 0 || dayData.debits > 0;
+
             cells.push(
-                <TouchableOpacity key={d} style={styles.calendarCellTouchable} onPress={() => onCalendarDatePress(d)} activeOpacity={0.8}>
-                    <View style={styles.calendarCell}>
-                        <Text style={styles.calendarDate}>{d}</Text>
+                <TouchableOpacity
+                    key={d}
+                    style={styles.calCellTouchable}
+                    onPress={() => onCalendarDatePress(d)}
+                    activeOpacity={0.75}
+                >
+                    <View
+                        style={[
+                            styles.calCell,
+                            { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder },
+                            hasActivity && { borderColor: theme.colors.primary },
+                        ]}
+                    >
+                        <Text style={[styles.calDateNum, { color: theme.colors.text }]}>{d}</Text>
                         {hasActivity && (
-                            <Text style={[styles.calendarAmount, net >= 0 ? styles.amountCredit : styles.amountDebit]}>
+                            <Text
+                                style={[
+                                    styles.calCellAmount,
+                                    { color: net >= 0 ? theme.colors.emerald : theme.colors.rose },
+                                ]}
+                                numberOfLines={1}
+                            >
                                 {net >= 0 ? "+" : "-"}₹{formatIndianCurrency(Math.abs(net), 0)}
                             </Text>
                         )}
@@ -918,247 +1079,494 @@ export default function ExpensesScreen() {
             );
         }
 
-        // trailing blanks to fill last week
         while (cells.length % 7 !== 0) {
-            cells.push(<View key={`t${cells.length}`} style={styles.calendarCellEmpty} />);
+            cells.push(<View key={`t${cells.length}`} style={styles.calCellEmpty} />);
         }
 
-        // group into rows of 7
         const rows: React.ReactNode[] = [];
         for (let i = 0; i < cells.length; i += 7) {
             rows.push(
-                <View key={`r${i}`} style={styles.calendarRow}>
+                <View key={`r${i}`} style={styles.calRow}>
                     {cells.slice(i, i + 7)}
                 </View>
             );
         }
 
-        return <View style={{ padding: 8 }}>{rows}</View>;
+        return <View style={{ paddingVertical: 8 }}>{rows}</View>;
     }
 }
 
 const styles = StyleSheet.create({
-    safe: { flex: 1, backgroundColor: "#0f172a" },
-    center: { justifyContent: "center", alignItems: "center" },
-    header: {
-        paddingTop: Platform.OS === "ios" ? 44 : 20,
-        paddingHorizontal: 18,
-        paddingBottom: 14,
-        backgroundColor: "#06202a",
-        borderBottomColor: "rgba(255,255,255,0.04)",
-        borderBottomWidth: 1,
-        shadowColor: "#000",
-        shadowOpacity: 0.12,
-        shadowRadius: 12,
+    safe: {
+        flex: 1,
+    },
+    center: {
+        justifyContent: "center",
+        alignItems: "center",
+    },
+    headerBar: {
+        flexDirection: "row",
+        alignItems: "center",
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+    },
+    navBtn: {
+        width: 38,
+        height: 38,
+        borderRadius: 12,
+        borderWidth: 1,
         alignItems: "center",
         justifyContent: "center",
-        position: "relative",
     },
-    title: { color: "#fff", fontSize: 22, fontWeight: "900", textAlign: "center" },
-    headerRight: { position: "absolute", right: 18, top: Platform.OS === "ios" ? 44 : 20, flexDirection: "row", alignItems: "center", gap: 8 },
-    emailSmall: { color: "#cfeeea", marginRight: 8, fontSize: 12 },
-    pill: {
-        backgroundColor: "#083344",
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-        borderRadius: 999,
+    filterBadgeDot: {
+        position: "absolute",
+        top: 6,
+        right: 6,
+        width: 7,
+        height: 7,
+        borderRadius: 4,
     },
-    pillText: { color: "#a7f3d0", fontWeight: "700" },
-
-    viewModeRow: {
-        flexDirection: "row",
-        padding: 12,
-        backgroundColor: "#06202a",
-        justifyContent: "space-between",
-    },
-    modeBtn: {
-        paddingVertical: 8,
-        paddingHorizontal: 12,
-        borderRadius: 999,
-        backgroundColor: "#04202a",
-        marginRight: 8,
-    },
-    modeBtnActive: { backgroundColor: "#06b6d4" },
-    modeText: { color: "#9ca3af", fontWeight: "700", fontSize: 12 },
-    modeTextActive: { color: "#06202a" },
-
-    content: {
+    headerTitleWrap: {
         flex: 1,
-        backgroundColor: "#f7fbff",
-        borderTopLeftRadius: 18,
-        borderTopRightRadius: 18,
-        marginTop: -6,
-        padding: 14,
-    },
-
-    sectionHeader: {
-        backgroundColor: "transparent",
-        paddingVertical: 8,
-    },
-    sectionHeaderText: { fontWeight: "800", color: "#111827" },
-
-    rowCard: {
-        backgroundColor: "#fff",
-        borderRadius: 14,
-        padding: 14,
-        flexDirection: "row",
         alignItems: "center",
-        elevation: 3,
-        shadowColor: "#000",
-        shadowOpacity: 0.06,
-        shadowRadius: 8,
+    },
+    headerTitle: {
+        fontSize: 17,
+        fontWeight: "800",
+        letterSpacing: -0.3,
+    },
+    headerSubtitle: {
+        fontSize: 11,
+        marginTop: 1,
+        fontWeight: "500",
+    },
+    headerRightActions: {
+        flexDirection: "row",
+        gap: 8,
+    },
+    segmentedContainer: {
+        flexDirection: "row",
+        marginHorizontal: 16,
+        marginVertical: 12,
+        borderRadius: 14,
+        padding: 3,
+    },
+    segmentItem: {
+        flex: 1,
+        paddingVertical: 8,
+        borderRadius: 11,
+        alignItems: "center",
+    },
+    segmentItemActive: {
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.08,
+        shadowRadius: 4,
+        elevation: 2,
+    },
+    segmentText: {
+        fontSize: 12,
+        fontWeight: "600",
+    },
+    filterPillRow: {
+        paddingHorizontal: 16,
         marginBottom: 8,
     },
-    rowLeft: { width: 110, alignItems: "flex-start", marginRight: 12 },
-    rowRight: { flex: 1 },
-    amount: { fontSize: 18, fontWeight: "900", color: "#0f172a" },
-    desc: { fontWeight: "800", color: "#0f172a" },
-    small: { color: "#6b7280", fontSize: 12 },
-    muted: { color: "#6b7280", fontSize: 12, marginTop: 4 },
-
-    aggregateCard: {
-        backgroundColor: "#fff",
-        padding: 16,
-        borderRadius: 14,
-        marginBottom: 12,
-        elevation: 3,
-        shadowColor: "#000",
-        shadowOpacity: 0.06,
-        shadowRadius: 8,
-    },
-    aggregateTitle: { fontWeight: "900", color: "#0f172a" },
-    aggregateRange: { color: "#6b7280", marginTop: 6 },
-    aggregateAmount: { fontSize: 18, fontWeight: "900", color: "#059669", marginTop: 10 },
-
-    emptyText: { textAlign: "center", color: "#6b7280", padding: 24 },
-
-    modalBackdrop: {
-        flex: 1,
-        justifyContent: "flex-end",
-        backgroundColor: "rgba(0,0,0,0.45)",
-    },
-    modalCard: {
-        backgroundColor: "#fff",
-        padding: 16,
-        borderTopLeftRadius: 16,
-        borderTopRightRadius: 16,
-    },
-    modalTitle: { fontSize: 18, fontWeight: "900", marginBottom: 12, color: "#0f172a" },
-    input: { backgroundColor: "#f3f4f6", padding: 12, borderRadius: 12, marginBottom: 8 },
-
-    primaryBtn: {
-        backgroundColor: "#06b6d4",
-        padding: 12,
-        borderRadius: 12,
+    activeFilterPill: {
+        flexDirection: "row",
         alignItems: "center",
-    },
-    primaryBtnText: { color: "#fff", fontWeight: "900" },
-    secondaryBtn: {
-        backgroundColor: "#fff",
-        borderColor: "#e5e7eb",
+        alignSelf: "flex-start",
+        gap: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 20,
         borderWidth: 1,
-        padding: 12,
-        borderRadius: 12,
-        alignItems: "center",
     },
-    secondaryBtnText: { color: "#374151", fontWeight: "700" },
-    editBtn: { backgroundColor: "#06b6d4", flex: 1, marginRight: 8 },
-    deleteBtn: { backgroundColor: "#fff", borderColor: "#fee2e2", borderWidth: 1, paddingVertical: 12, paddingHorizontal: 12, borderRadius: 12 },
-
-    calendarHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 12, marginBottom: 8 },
-    navBtn: { padding: 8 },
-    navText: { color: "#0f172a", fontWeight: "900" },
-    calendarTitle: { color: "#0f172a", fontWeight: "900", fontSize: 16 },
-    hint: { color: "#6b7280", textAlign: "center", marginVertical: 10 },
-
-    calendarRow: {
+    activeFilterPillText: {
+        fontSize: 12,
+        fontWeight: "700",
+    },
+    contentWrap: {
+        flex: 1,
+    },
+    sectionHeader: {
+        paddingVertical: 8,
+        paddingHorizontal: 4,
+    },
+    sectionHeaderText: {
+        fontSize: 12,
+        fontWeight: "700",
+        textTransform: "uppercase",
+        letterSpacing: 0.5,
+    },
+    itemCard: {
         flexDirection: "row",
+        alignItems: "center",
+        borderRadius: 16,
+        borderWidth: 1,
+        padding: 14,
+        marginBottom: 8,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 1 },
+        shadowOpacity: 0.04,
+        shadowRadius: 6,
+        elevation: 2,
+    },
+    catCircle: {
+        width: 42,
+        height: 42,
+        borderRadius: 13,
+        alignItems: "center",
+        justifyContent: "center",
+        marginRight: 12,
+    },
+    catCircleLarge: {
+        width: 52,
+        height: 52,
+        borderRadius: 16,
+        alignItems: "center",
+        justifyContent: "center",
+        marginRight: 14,
+    },
+    itemMain: {
+        flex: 1,
+    },
+    itemTitle: {
+        fontSize: 15,
+        fontWeight: "700",
+        marginBottom: 2,
+    },
+    itemSub: {
+        fontSize: 12,
+        fontWeight: "500",
+    },
+    itemRight: {
+        alignItems: "flex-end",
+    },
+    itemAmount: {
+        fontSize: 16,
+        fontWeight: "800",
+    },
+    itemPayBadge: {
+        fontSize: 11,
+        fontWeight: "500",
+        marginTop: 2,
+    },
+    emptyBox: {
+        borderWidth: 1,
+        borderRadius: 18,
+        padding: 32,
+        alignItems: "center",
+        marginTop: 40,
+    },
+    emptyIcon: {
+        fontSize: 40,
         marginBottom: 8,
     },
-
-    calendarCell: {
+    emptyMsg: {
+        fontSize: 16,
+        fontWeight: "800",
+        marginBottom: 4,
+    },
+    emptyHint: {
+        fontSize: 13,
+        textAlign: "center",
+    },
+    emptyTitle: {
+        fontSize: 18,
+        fontWeight: "800",
+        marginBottom: 8,
+    },
+    aggregateCard: {
+        borderRadius: 18,
+        borderWidth: 1,
+        padding: 16,
+        marginBottom: 12,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.04,
+        shadowRadius: 8,
+        elevation: 2,
+    },
+    aggHeader: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 12,
+    },
+    aggTitle: {
+        fontSize: 15,
+        fontWeight: "800",
+    },
+    aggSub: {
+        fontSize: 12,
+        marginTop: 2,
+    },
+    aggBreakdown: {
+        flexDirection: "row",
+        borderRadius: 12,
+        borderWidth: 1,
+        padding: 10,
+        marginBottom: 12,
+    },
+    aggStat: {
         flex: 1,
-        backgroundColor: "#fff",
-        paddingVertical: 10,
-        paddingHorizontal: 6,
+        alignItems: "center",
+    },
+    aggStatLabel: {
+        fontSize: 11,
+        fontWeight: "600",
+        marginBottom: 2,
+    },
+    aggStatVal: {
+        fontSize: 14,
+        fontWeight: "800",
+    },
+    aggStatDivider: {
+        width: 1,
+    },
+    aggFooter: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+    },
+    aggCount: {
+        fontSize: 12,
+    },
+    aggNet: {
+        fontSize: 15,
+        fontWeight: "800",
+    },
+    calendarPanel: {
+        borderRadius: 20,
+        borderWidth: 1,
+        padding: 16,
+    },
+    calMonthNav: {
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        marginBottom: 8,
+    },
+    calNavBtn: {
+        width: 32,
+        height: 32,
         borderRadius: 10,
         alignItems: "center",
         justifyContent: "center",
-        minHeight: 72,
-        marginHorizontal: 4,
-        elevation: 2,
-        shadowColor: "#000",
-        shadowOpacity: 0.04,
-        shadowRadius: 6,
     },
-    calendarCellTouchable: {
-        flex: 1,
-        marginHorizontal: 4,
+    calMonthLabel: {
+        fontSize: 16,
+        fontWeight: "800",
     },
-    calendarCellEmpty: {
-        flex: 1,
-        marginHorizontal: 4,
-        minHeight: 72,
+    calHint: {
+        fontSize: 12,
+        textAlign: "center",
+        marginBottom: 14,
     },
-    calendarDate: { fontWeight: "800", color: "#0f172a", fontSize: 14 },
-    calendarAmount: { color: "#059669", marginTop: 6, fontSize: 12 },
-
-    // detail modal
-    detailCard: {
-        backgroundColor: "#fff",
-        padding: 16,
-        margin: 18,
-        borderRadius: 14,
-    },
-    detailAmount: { fontSize: 22, fontWeight: "900", color: "#0f172a", marginTop: 4 },
-    detailWhen: { color: "#6b7280", marginTop: 4 },
-    detailLabel: { marginTop: 10, color: "#6b7280", fontWeight: "700" },
-    detailText: { fontWeight: "700", color: "#0f172a", marginTop: 4 },
-    detailImage: { width: "100%", height: 160, marginTop: 10, borderRadius: 10 },
-
-    tagChip: { backgroundColor: "#f3f4f6", paddingHorizontal: 8, paddingVertical: 6, borderRadius: 16, marginRight: 6, marginBottom: 6 },
-    tagText: { color: "#374151", fontWeight: "700" },
-
-    primaryBtnTextSmall: { color: "#fff" },
-
-    emptyTitle: { color: "#fff", fontWeight: "800" },
-
-    amountCredit: { color: "#10b981" },
-    amountDebit: { color: "#ef4444" },
-    aggValuesRow: { flexDirection: "row", gap: 10, marginTop: 6 },
-    aggDebitText: { color: "#ef4444", fontSize: 13, fontWeight: "600" },
-    aggCreditText: { color: "#10b981", fontSize: 13, fontWeight: "600" },
-    aggNetPositive: { color: "#10b981" },
-    aggNetNegative: { color: "#ef4444" },
-    fieldLabel: { color: "#374151", fontWeight: "700", marginBottom: 6 },
-    typeSelectorRow: { flexDirection: "row", gap: 8, marginBottom: 12 },
-    typeFilterBtn: { flex: 1, paddingVertical: 8, borderRadius: 8, borderWidth: 1, alignItems: "center" },
-    typeFilterBtnInactive: { backgroundColor: "#f3f4f6", borderColor: "#e5e7eb" },
-    typeFilterBtnActive: { backgroundColor: "#06b6d4", borderColor: "#06b6d4" },
-    typeFilterText: { color: "#6b7280", fontWeight: "700", fontSize: 12 },
-    typeFilterTextActive: { color: "#fff" },
-    fab: {
-        position: "absolute",
-        bottom: 24,
-        right: 24,
-        backgroundColor: "#06b6d4",
-        borderRadius: 28,
-        paddingHorizontal: 20,
-        paddingVertical: 14,
+    calRow: {
         flexDirection: "row",
+        marginBottom: 6,
+    },
+    calCellTouchable: {
+        flex: 1,
+        marginHorizontal: 3,
+    },
+    calCell: {
+        borderRadius: 12,
+        borderWidth: 1,
+        paddingVertical: 8,
+        paddingHorizontal: 4,
         alignItems: "center",
         justifyContent: "center",
-        elevation: 6,
-        shadowColor: "#000",
-        shadowOpacity: 0.2,
-        shadowRadius: 10,
-        shadowOffset: { width: 0, height: 4 },
-        zIndex: 50,
+        minHeight: 64,
     },
-    fabText: {
-        color: "#fff",
-        fontWeight: "900",
+    calCellEmpty: {
+        flex: 1,
+        marginHorizontal: 3,
+        minHeight: 64,
+    },
+    calDateNum: {
+        fontSize: 13,
+        fontWeight: "800",
+    },
+    calCellAmount: {
+        fontSize: 10,
+        fontWeight: "800",
+        marginTop: 4,
+    },
+    modalBackdrop: {
+        flex: 1,
+        justifyContent: "flex-end",
+        backgroundColor: "rgba(0, 0, 0, 0.5)",
+    },
+    sheetCard: {
+        borderTopLeftRadius: 24,
+        borderTopRightRadius: 24,
+        paddingHorizontal: 20,
+        paddingTop: 12,
+        paddingBottom: 36,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: -4 },
+        shadowOpacity: 0.12,
+        shadowRadius: 16,
+        elevation: 20,
+    },
+    sheetHandle: {
+        width: 38,
+        height: 4,
+        borderRadius: 2,
+        backgroundColor: "rgba(148, 163, 184, 0.4)",
+        alignSelf: "center",
+        marginBottom: 16,
+    },
+    sheetHeader: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 16,
+    },
+    sheetTitle: {
+        fontSize: 18,
+        fontWeight: "800",
+    },
+    clearBtnText: {
+        fontSize: 14,
+        fontWeight: "700",
+    },
+    inputLabel: {
+        fontSize: 11,
+        fontWeight: "700",
+        letterSpacing: 0.5,
+        marginBottom: 6,
+        marginTop: 10,
+    },
+    typeSegment: {
+        flexDirection: "row",
+        borderRadius: 12,
+        padding: 3,
+        marginBottom: 6,
+    },
+    typeSegmentItem: {
+        flex: 1,
+        paddingVertical: 8,
+        borderRadius: 9,
+        alignItems: "center",
+    },
+    typeSegmentText: {
+        fontSize: 13,
+        fontWeight: "700",
+    },
+    inputField: {
+        borderWidth: 1,
+        borderRadius: 12,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        fontSize: 14,
+    },
+    primaryBtn: {
+        paddingVertical: 14,
+        borderRadius: 14,
+        alignItems: "center",
+    },
+    primaryBtnText: {
+        color: "#FFFFFF",
         fontSize: 15,
-        marginLeft: 6,
+        fontWeight: "800",
+    },
+    detailHeaderRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        marginBottom: 18,
+    },
+    detailAmountBig: {
+        fontSize: 26,
+        fontWeight: "900",
+    },
+    detailTypeLabel: {
+        fontSize: 12,
+        fontWeight: "600",
+        marginTop: 2,
+    },
+    detailInfoBox: {
+        borderRadius: 14,
+        borderWidth: 1,
+        padding: 14,
+        marginBottom: 14,
+    },
+    detailRow: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        paddingVertical: 4,
+    },
+    detailDivider: {
+        height: StyleSheet.hairlineWidth,
+        marginVertical: 6,
+    },
+    detailKey: {
+        fontSize: 13,
+        fontWeight: "500",
+    },
+    detailVal: {
+        fontSize: 13,
+        fontWeight: "700",
+    },
+    tagWrap: {
+        flexDirection: "row",
+        flexWrap: "wrap",
+        gap: 6,
+        marginBottom: 14,
+    },
+    tagPill: {
+        paddingHorizontal: 10,
+        paddingVertical: 5,
+        borderRadius: 20,
+    },
+    tagPillText: {
+        fontSize: 12,
+        fontWeight: "600",
+    },
+    receiptPhoto: {
+        width: "100%",
+        height: 180,
+        borderRadius: 12,
+        marginBottom: 14,
+    },
+    detailActionsRow: {
+        flexDirection: "row",
+        gap: 10,
+        marginTop: 4,
+    },
+    actionBtnPrimary: {
+        flex: 1,
+        paddingVertical: 13,
+        borderRadius: 12,
+        alignItems: "center",
+    },
+    actionBtnPrimaryText: {
+        color: "#FFFFFF",
+        fontWeight: "800",
+        fontSize: 14,
+    },
+    actionBtnDelete: {
+        flex: 1,
+        paddingVertical: 13,
+        borderRadius: 12,
+        borderWidth: 1,
+        alignItems: "center",
+    },
+    actionBtnDeleteText: {
+        fontWeight: "800",
+        fontSize: 14,
+    },
+    actionBtnClose: {
+        paddingHorizontal: 16,
+        paddingVertical: 13,
+        borderRadius: 12,
+        alignItems: "center",
+    },
+    actionBtnCloseText: {
+        fontWeight: "700",
+        fontSize: 14,
     },
 });

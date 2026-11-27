@@ -31,6 +31,7 @@ class SmsReceiver : BroadcastReceiver() {
 
         val sb = StringBuilder()
         var sender = ""
+        var msgTimestamp = 0L
         for (pdu in pdus) {
             val msg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && format != null) {
                 SmsMessage.createFromPdu(pdu as ByteArray, format)
@@ -40,6 +41,9 @@ class SmsReceiver : BroadcastReceiver() {
             }
             sb.append(msg.messageBody ?: "")
             if (sender.isEmpty()) sender = msg.originatingAddress ?: ""
+            if (msgTimestamp == 0L) {
+                msgTimestamp = msg.timestampMillis
+            }
         }
 
         val body = sb.toString().trim()
@@ -58,10 +62,11 @@ class SmsReceiver : BroadcastReceiver() {
 
         // 3. Classify transaction type
         val type = TransactionClassifier.identify(body)
-        val timestamp = System.currentTimeMillis()
+        val timestamp = if (msgTimestamp > 0L) msgTimestamp else System.currentTimeMillis()
+        val isoDate = TransactionClassifier.extractDateTime(body, timestamp)
         val msgId = "${sender}_${timestamp}"
 
-        Log.d(TAG, "Financial SMS detected: ₹$amount ($type) from $sender")
+        Log.d(TAG, "Financial SMS detected: ₹$amount ($type) from $sender at $isoDate")
 
         // 4. If app is in foreground, emit to React Native directly
         if (SmsListenerModule.isAppInForeground) {
@@ -70,7 +75,7 @@ class SmsReceiver : BroadcastReceiver() {
         }
 
         // 5. App is in background or closed: Show high-priority Heads-Up System Notification
-        showTransactionNotification(context, amount, type, sender, body, msgId, timestamp)
+        showTransactionNotification(context, amount, type, sender, body, msgId, timestamp, isoDate)
     }
 
     private fun showTransactionNotification(
@@ -80,7 +85,8 @@ class SmsReceiver : BroadcastReceiver() {
         sender: String,
         body: String,
         msgId: String,
-        timestamp: Long
+        timestamp: Long,
+        isoDate: String
     ) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         createNotificationChannel(context, nm)
@@ -106,9 +112,7 @@ class SmsReceiver : BroadcastReceiver() {
             putExtra("type", type)
             putExtra("sender", sender)
             putExtra("body", body)
-            putExtra("date", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }.format(java.util.Date(timestamp)))
+            putExtra("date", isoDate)
             putExtra("msg_id", msgId)
         }
         val addPendingIntent = PendingIntent.getBroadcast(
@@ -122,9 +126,7 @@ class SmsReceiver : BroadcastReceiver() {
         val prefillObj = JSONObject().apply {
             put("amount", amount)
             put("type", type)
-            put("date", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }.format(java.util.Date(timestamp)))
+            put("date", isoDate)
             put("description", "$sender: ${body.take(180)}")
             put("source", "sms_listener")
             put("messageId", msgId)

@@ -1,10 +1,13 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useFocusEffect, useNavigation } from "@react-navigation/native";
+import { router } from "expo-router";
 import { addDoc, collection, doc, serverTimestamp } from "firebase/firestore";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
     ActivityIndicator,
     Alert,
     FlatList,
+    NativeModules,
     PermissionsAndroid,
     Platform,
     StyleSheet,
@@ -15,27 +18,19 @@ import {
 import SmsAndroid from "react-native-get-sms-android";
 import { useAuth } from "./AuthProvider";
 import { db } from "./firebase";
-// NEW: navigation helpers
-import { useNavigation } from "@react-navigation/native";
-import { router } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
+import AppHeader from "./components/AppHeader";
+import { IconCheck, IconClose, IconMessage, IconRefresh } from "./components/Icons";
+import { useTheme } from "./theme";
+import { extractDateTimeFromMessage } from "./utils/dateParser";
+import { classifySmS, guessTransactionMeta } from "./utils/smsClassifier";
 import { identifyTransactionType } from "./utils/transactionType";
-
-/**
- * MessagesInboxScreen
- * - Android only: reads device SMS inbox
- * - Parses messages to detect amount/date/desc
- * - Shows Add expense / Add detailed expense / Ignore buttons
- * - "Add detailed expense" opens AddExpense screen with prefilled values
- * - Adds expense to Firestore under users/{encodedEmail}/expenses
- * - Stores ignored message signatures in AsyncStorage to avoid repeat prompts
- */
 
 type SmsItem = {
     _id: string;
     address: string;
     body: string;
-    date: number; // millis
+    date: number;
 };
 
 type ParsedExpense = {
@@ -43,6 +38,8 @@ type ParsedExpense = {
     type: "debit" | "credit";
     date?: Date;
     description?: string;
+    category?: string;
+    paymentMethod?: string | null;
     tags?: string[];
 };
 
@@ -50,46 +47,104 @@ const IGNORED_KEY = "messages_ignored_v1";
 
 export default function MessagesInboxScreen() {
     const { user, loading: authLoading } = useAuth();
+    const { theme } = useTheme();
     const [loading, setLoading] = useState(true);
     const [smsList, setSmsList] = useState<SmsItem[]>([]);
     const [ignored, setIgnored] = useState<Record<string, boolean>>({});
     const [workingId, setWorkingId] = useState<string | null>(null);
-    const nav: any = useNavigation(); // try react-navigation first
+    const nav: any = useNavigation();
+
+    // Reload ignored messages from AsyncStorage + native background SharedPreferences
+    const reloadIgnored = useCallback(async () => {
+        try {
+            const stored = await AsyncStorage.getItem(IGNORED_KEY);
+            const merged: Record<string, boolean> = stored ? JSON.parse(stored) : {};
+
+            if (Platform.OS === "android" && typeof NativeModules.SmsListener?.getBackgroundIgnoredIds === "function") {
+                try {
+                    const rawBg = await NativeModules.SmsListener.getBackgroundIgnoredIds();
+                    const bgMap: Record<string, boolean> = JSON.parse(rawBg || "{}");
+                    let changed = false;
+                    for (const key of Object.keys(bgMap)) {
+                        if (bgMap[key] && !merged[key]) {
+                            merged[key] = true;
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        await AsyncStorage.setItem(IGNORED_KEY, JSON.stringify(merged));
+                    }
+                } catch {}
+            }
+
+            setIgnored(merged);
+        } catch (e) {
+            console.warn("Failed to reload ignored messages", e);
+        }
+    }, []);
+
+    // Re-check ignored items every time screen gains focus
+    useFocusEffect(
+        useCallback(() => {
+            reloadIgnored();
+        }, [reloadIgnored])
+    );
 
     useEffect(() => {
         (async () => {
-            const stored = await AsyncStorage.getItem(IGNORED_KEY);
-            setIgnored(stored ? JSON.parse(stored) : {});
+            await reloadIgnored();
             setLoading(false);
         })();
-    }, []);
+    }, [reloadIgnored]);
+
+    async function markSmsIgnoredLocally(sms: SmsItem) {
+        try {
+            const stored = await AsyncStorage.getItem(IGNORED_KEY);
+            const current: Record<string, boolean> = stored ? JSON.parse(stored) : { ...ignored };
+            if (sms._id) {
+                current[sms._id] = true;
+                current[String(sms._id)] = true;
+            }
+            if (sms.date) {
+                current[String(sms.date)] = true;
+            }
+            if (sms.address && sms.date) {
+                current[`${sms.address}_${sms.date}`] = true;
+            }
+            await AsyncStorage.setItem(IGNORED_KEY, JSON.stringify(current));
+            setIgnored(current);
+            return current;
+        } catch (err) {
+            console.warn("Failed to mark sms ignored locally", err);
+            const fallback = { ...ignored, [sms._id]: true };
+            setIgnored(fallback);
+            return fallback;
+        }
+    }
 
     async function requestAndLoadSms() {
-        console.log("Requesting SMS read permission...");
         if (Platform.OS !== "android") {
-            console.log("SMS reading not supported on this platform");
-            Alert.alert("Not supported", "Reading SMS is available only on Android.");
+            Alert.alert("Not supported", "Reading SMS is available only on Android devices.");
             return;
         }
 
         const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.READ_SMS, {
             title: "Read SMS permission",
-            message: "Spendly needs permission to read SMS to detect expense messages (Android only).",
+            message: "Spendly needs permission to read SMS to auto-detect expense messages.",
             buttonPositive: "Allow",
             buttonNegative: "Deny",
         });
-        console.log("SMS read permission result:", granted);
 
         if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-            console.log("SMS read permission denied");
             Alert.alert("Permission denied", "Cannot read SMS without permission.");
             return;
         }
 
-        console.log("Loading SMS messages...");
-
         setLoading(true);
-        // simple filter: inbox, latest 200 messages
+
+        // Always reload ignored map when refreshing
+        await reloadIgnored();
+
         const filter = {
             box: "inbox",
             maxCount: 50,
@@ -105,10 +160,14 @@ export default function MessagesInboxScreen() {
             (count: number, smsString: string) => {
                 try {
                     const arr = JSON.parse(smsString) as SmsItem[];
-                    // Normalize and keep messages that look like they contain an amount or keywords
                     const candidates = arr
-                        .map((s) => ({ _id: String(s._id || s.date || `${s.address}_${s.date}`), address: s.address, body: s.body || "", date: Number(s.date) || Date.now() }))
-                        .filter((s) => /₹|rs\.?|inr|paid|spent|debited|credited|received|refund|cashback|salary|deposit|withdrawn|order|txn|transaction|amount/i.test(s.body))
+                        .map((s) => ({
+                            _id: String(s._id || s.date || `${s.address}_${s.date}`),
+                            address: s.address,
+                            body: s.body || "",
+                            date: Number(s.date) || Date.now(),
+                        }))
+                        .filter((s) => classifySmS(s.body).isTransaction)
                         .slice(0, 150);
                     setSmsList(candidates);
                 } catch (e) {
@@ -122,7 +181,6 @@ export default function MessagesInboxScreen() {
     }
 
     useEffect(() => {
-        // initial load on mount for Android
         if (Platform.OS === "android") requestAndLoadSms();
         else setLoading(false);
     }, []);
@@ -137,24 +195,22 @@ export default function MessagesInboxScreen() {
         try {
             const userKey = encodeURIComponent(user.email);
             const expensesRef = collection(doc(db, "users", userKey), "expenses");
+            const finalDate = p?.date ? p.date : extractDateTimeFromMessage(sms.body, sms.date);
             const payload: any = {
-                date: p?.date ? p.date : new Date(sms.date),
+                date: (finalDate instanceof Date ? finalDate : new Date(finalDate)).toISOString(),
                 amount: p?.amount ?? 0,
                 type: p?.type ?? "debit",
                 description: p?.description ?? `${sms.address}: ${sms.body.slice(0, 180)}`,
-                category: "Uncategorized",
-                paymentMethod: null,
+                category: p?.category ?? "Other",
+                paymentMethod: p?.paymentMethod ?? null,
                 tags: p?.tags ?? [],
                 createdAt: serverTimestamp(),
                 meta: { fromMessageId: sms._id, messageBodySnippet: sms.body.slice(0, 120) },
             };
-            const docRef = await addDoc(expensesRef, payload);
-            // mark as ignored/processed locally so it doesn't appear again
-            const newIgnored = { ...ignored, [sms._id]: true };
-            await AsyncStorage.setItem(IGNORED_KEY, JSON.stringify(newIgnored));
-            setIgnored(newIgnored);
+            await addDoc(expensesRef, payload);
+            await markSmsIgnoredLocally(sms);
             setWorkingId(null);
-            Alert.alert("Added", "Expense created from message");
+            Alert.alert("Success", "Transaction recorded!");
         } catch (err: any) {
             console.warn(err);
             setWorkingId(null);
@@ -162,140 +218,181 @@ export default function MessagesInboxScreen() {
         }
     }
 
-    // NEW: open AddExpense screen with prefilled values for detailed editing
     async function openAddDetailed(sms: SmsItem, p: ParsedExpense | null) {
+        const finalDate = p?.date ? p.date : extractDateTimeFromMessage(sms.body, sms.date);
         const prefill = {
             amount: p?.amount ?? 0,
             type: p?.type ?? "debit",
-            date: (p?.date ?? new Date(sms.date)).toISOString(),
+            date: (finalDate instanceof Date ? finalDate : new Date(finalDate)).toISOString(),
             description: p?.description ?? `${sms.address}: ${sms.body.slice(0, 180)}`,
+            category: p?.category,
+            paymentMethod: p?.paymentMethod,
             source: "sms",
             messageId: sms._id,
+            smsDate: sms.date,
+            smsAddress: sms.address,
             tags: p?.tags ?? [],
         };
 
-        // Mark the source message as processed locally before navigation so it won't reappear.
-        try {
-            const newIgnored = { ...ignored, [sms._id]: true };
-            await AsyncStorage.setItem(IGNORED_KEY, JSON.stringify(newIgnored));
-            setIgnored(newIgnored);
-        } catch (err) {
-            console.warn("Failed to mark message processed locally", err);
-            // continue to navigation even if marking failed
-        }
+        await markSmsIgnoredLocally(sms);
 
-        // Try react-navigation first
-        try {
-            if (nav && typeof nav.navigate === "function") {
-                // adjust route name if different in your app
-                nav.navigate("AddExpenseScreen", { prefill });
-                return;
-            }
-        } catch (e) {
-            // ignore and fallback
-        }
-
-        // Fallback: expo-router push with encoded prefill (adjust path if needed)
         try {
             const encoded = encodeURIComponent(JSON.stringify(prefill));
-            router.push(`/AddExpenseScreen?prefill=${encoded}`);
+            router.push(`/AddExpenseScreen?prefill=${encoded}` as any);
+            return;
         } catch (e) {
-            Alert.alert("Navigation failed", "Unable to open AddExpense screen. Check routing setup.");
+            try {
+                if (nav && typeof nav.navigate === "function") {
+                    nav.navigate("AddExpenseScreen", { prefill });
+                    return;
+                }
+            } catch (navErr) {}
+            Alert.alert("Navigation failed", "Unable to open AddExpense screen.");
         }
     }
 
     async function ignoreSms(sms: SmsItem) {
-        const newIgnored = { ...ignored, [sms._id]: true };
-        await AsyncStorage.setItem(IGNORED_KEY, JSON.stringify(newIgnored));
-        setIgnored(newIgnored);
+        await markSmsIgnoredLocally(sms);
     }
 
     if (authLoading || loading) {
         return (
-            <SafeAreaView style={styles.safe}>
-                <View style={styles.center}>
-                    <ActivityIndicator size="large" color="#06b6d4" />
-                </View>
+            <SafeAreaView style={[styles.safe, styles.center, { backgroundColor: theme.colors.background }]}>
+                <ActivityIndicator size="large" color={theme.colors.primary} />
             </SafeAreaView>
         );
     }
 
-    return (
-        <SafeAreaView style={styles.safe}>
-            <View style={styles.header}>
-                <Text style={styles.title}>Device Messages</Text>
-                <TouchableOpacity style={styles.refresh} onPress={() => requestAndLoadSms()}>
-                    <Text style={styles.refreshText}>Refresh</Text>
-                </TouchableOpacity>
-            </View>
+    const unignored = parsed.filter((it) => {
+        const s = it.sms;
+        const id = s._id ? String(s._id) : "";
+        const dateStr = s.date ? String(s.date) : "";
+        const addrDate = s.address && s.date ? `${s.address}_${s.date}` : "";
+        if (id && ignored[id]) return false;
+        if (dateStr && ignored[dateStr]) return false;
+        if (addrDate && ignored[addrDate]) return false;
+        return true;
+    });
 
-            {Platform.OS !== "android" ? (
-                <View style={styles.noteBox}>
-                    <Text style={styles.noteText}>Reading SMS is supported only on Android. Use the cloud inbox otherwise.</Text>
+    return (
+        <SafeAreaView edges={["top"]} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
+            <AppHeader
+                title="SMS Inbox"
+                subtitle="Auto-detected bank alerts"
+                onBack={() => router.back()}
+                right={
+                    <TouchableOpacity
+                        activeOpacity={0.7}
+                        onPress={requestAndLoadSms}
+                        style={[styles.refreshBtn, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}
+                    >
+                        <IconRefresh size={16} color={theme.colors.primary} />
+                    </TouchableOpacity>
+                }
+            />
+
+            {Platform.OS !== "android" && (
+                <View style={[styles.noticeCard, { backgroundColor: theme.colors.primaryGlow, borderColor: theme.colors.primary }]}>
+                    <Text style={[styles.noticeText, { color: theme.colors.text }]}>
+                        Reading device SMS is available exclusively on Android.
+                    </Text>
                 </View>
-            ) : null}
+            )}
 
             <FlatList
-                contentContainerStyle={{ padding: 12, paddingBottom: 80 }}
-                data={parsed.filter((it) => !ignored[it.sms._id])}
+                contentContainerStyle={styles.listContent}
+                data={unignored}
                 keyExtractor={(it) => it.sms._id}
-                ListEmptyComponent={<Text style={styles.empty}>No candidate messages</Text>}
+                showsVerticalScrollIndicator={false}
+                ListEmptyComponent={
+                    <View style={[styles.emptyBox, { borderColor: theme.colors.cardBorder }]}>
+                        <Text style={{ fontSize: 36, marginBottom: 8 }}>📬</Text>
+                        <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>No new transaction messages</Text>
+                        <Text style={[styles.emptySub, { color: theme.colors.muted }]}>
+                            When you receive a bank SMS, it will appear here for one-tap tracking.
+                        </Text>
+                    </View>
+                }
                 renderItem={({ item }) => {
                     const s = item.sms;
                     const p = item.parsed;
                     const isWorking = workingId === s._id;
-                    return (
-                        <View style={styles.card}>
-                            <Text style={styles.address}>{s.address}</Text>
-                            <Text style={styles.body} numberOfLines={4}>{s.body}</Text>
-                            <Text style={styles.when}>{new Date(s.date).toLocaleString()}</Text>
+                    const isCredit = p?.type === "credit";
+                    const displayDate = p?.date || new Date(s.date);
 
-                            <View style={styles.parsedRow}>
-                                <View style={styles.parsedCol}>
-                                    <Text style={styles.parsedLabel}>Amount</Text>
-                                    <Text style={[styles.parsedValue, p?.type === "credit" ? { color: "#10b981" } : { color: "#ef4444" }]}>
-                                        {p?.type === "credit" ? "+" : "-"}₹{p?.amount ? p.amount.toFixed(2) : "--"}
+                    return (
+                        <View style={[styles.msgCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                            <View style={styles.cardHeader}>
+                                <View style={[styles.senderBadge, { backgroundColor: theme.colors.surfaceElevated }]}>
+                                    <IconMessage size={14} color={theme.colors.primary} />
+                                    <Text style={[styles.senderText, { color: theme.colors.text }]}>{s.address}</Text>
+                                </View>
+                                <Text style={[styles.dateText, { color: theme.colors.muted }]}>
+                                    {displayDate.toLocaleDateString([], { month: "short", day: "numeric" })} • {displayDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                                </Text>
+                            </View>
+
+                            <Text style={[styles.bodyText, { color: theme.colors.textSecondary }]} numberOfLines={3}>
+                                {s.body}
+                            </Text>
+
+                            {/* Detected Amount Badge */}
+                            <View style={[styles.detectedPillRow, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                                <View style={{ flex: 1 }}>
+                                    <Text style={[styles.detLabel, { color: theme.colors.muted }]}>DETECTED TRANSACTION</Text>
+                                    <Text
+                                        style={[
+                                            styles.detAmount,
+                                            { color: isCredit ? theme.colors.emerald : theme.colors.rose },
+                                        ]}
+                                    >
+                                        {isCredit ? "+" : "-"}₹{p?.amount ? p.amount.toFixed(2) : "--"}
                                     </Text>
                                 </View>
-                                <View style={styles.parsedCol}>
-                                    <Text style={styles.parsedLabel}>Type</Text>
-                                    <Text style={styles.parsedValue}>{p?.type === "credit" ? "🟢 Credit" : "🔴 Debit"}</Text>
-                                </View>
-                                <View style={styles.parsedCol}>
-                                    <Text style={styles.parsedLabel}>Date</Text>
-                                    <Text style={styles.parsedValue}>{p?.date ? p.date.toLocaleDateString() : new Date(s.date).toLocaleDateString()}</Text>
+                                <View
+                                    style={[
+                                        styles.typePill,
+                                        { backgroundColor: isCredit ? theme.colors.emerald + "20" : theme.colors.rose + "20" },
+                                    ]}
+                                >
+                                    <Text
+                                        style={[
+                                            styles.typePillText,
+                                            { color: isCredit ? theme.colors.emerald : theme.colors.rose },
+                                        ]}
+                                    >
+                                        {isCredit ? "Credit" : "Debit"}
+                                    </Text>
                                 </View>
                             </View>
 
+                            {/* Action Buttons */}
                             <View style={styles.actionsRow}>
                                 <TouchableOpacity
                                     disabled={isWorking}
-                                    style={[styles.addBtn, isWorking && { opacity: 0.6 }]}
+                                    activeOpacity={0.8}
+                                    style={[styles.addBtn, { backgroundColor: theme.colors.primary }, isWorking && { opacity: 0.6 }]}
                                     onPress={() => addExpenseFromSms(s, p)}
                                 >
-                                    <Text style={styles.addText}>{isWorking ? "Adding…" : "Add expense"}</Text>
+                                    <Text style={styles.addBtnText}>{isWorking ? "Saving..." : "Quick Add"}</Text>
                                 </TouchableOpacity>
 
-                                {/* NEW: Add detailed expense */}
                                 <TouchableOpacity
                                     disabled={isWorking}
-                                    style={[styles.addDetailedBtn, isWorking && { opacity: 0.6 }]}
+                                    activeOpacity={0.8}
+                                    style={[styles.editBtn, { backgroundColor: theme.colors.surfaceElevated }, isWorking && { opacity: 0.6 }]}
                                     onPress={() => openAddDetailed(s, p)}
                                 >
-                                    <Text style={styles.addDetailedText}>Add (detailed)</Text>
+                                    <Text style={[styles.editBtnText, { color: theme.colors.text }]}>Edit & Add</Text>
                                 </TouchableOpacity>
 
                                 <TouchableOpacity
                                     disabled={isWorking}
-                                    style={[styles.ignoreBtn, isWorking && { opacity: 0.6 }]}
-                                    onPress={() =>
-                                        Alert.alert("Ignore", "Ignore this message so it won't be suggested again?", [
-                                            { text: "Cancel", style: "cancel" },
-                                            { text: "Ignore", style: "destructive", onPress: () => ignoreSms(s) },
-                                        ])
-                                    }
+                                    activeOpacity={0.8}
+                                    style={styles.ignoreBtn}
+                                    onPress={() => ignoreSms(s)}
                                 >
-                                    <Text style={styles.ignoreText}>Ignore</Text>
+                                    <Text style={[styles.ignoreBtnText, { color: theme.colors.muted }]}>Ignore</Text>
                                 </TouchableOpacity>
                             </View>
                         </View>
@@ -306,98 +403,169 @@ export default function MessagesInboxScreen() {
     );
 }
 
-/* --- reuse parsing helpers (same logic as DB-based parser) --- */
-
 function parseMessageToExpense(m: { text: string; receivedAt: Date }): ParsedExpense | null {
     const txt = m.text || "";
-    const amountRegex = /(?:₹|Rs\.?|INR\s?)\s?([\d,]+(?:\.\d+)?)/i;
-    const amountMatch = txt.match(amountRegex) || txt.match(/([0-9]{1,3}(?:,[0-9]{3})*(?:\.\d+)?)(?!\S)/);
-    let amount = 0;
-    if (amountMatch) {
-        const raw = (amountMatch[1] || amountMatch[0]).replace(/,/g, "");
-        amount = parseFloat(raw) || 0;
-    }
+    const classification = classifySmS(txt);
+    if (!classification.isTransaction || classification.amount <= 0) return null;
 
-    let date: Date | undefined;
-    const dmatch = txt.match(/(\b[0-3]?\d[\/\-][0-1]?\d[\/\-](?:\d{2,4})\b)/);
-    if (dmatch) {
-        try {
-            const parts = dmatch[1].includes("/") ? dmatch[1].split("/") : dmatch[1].split("-");
-            let day = parseInt(parts[0], 10);
-            let month = parseInt(parts[1], 10) - 1;
-            let year = parts[2].length === 2 ? 2000 + parseInt(parts[2], 10) : parseInt(parts[2], 10);
-            date = new Date(year, month, day);
-        } catch (e) {
-            date = undefined;
-        }
-    }
-
-    if (!date) {
-        const txtDate = txt.match(/\b(on\s)?(\d{1,2})\s?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b/i);
-        if (txtDate) {
-            const day = parseInt(txtDate[2], 10);
-            const month = "JanFebMarAprMayJunJulAugSepOctNovDec".indexOf(txtDate[3].slice(0, 3)) / 3;
-            const year = new Date().getFullYear();
-            if (!Number.isNaN(month)) date = new Date(year, month, day);
-        }
-    }
-
+    const date = extractDateTimeFromMessage(txt, m.receivedAt);
     const type = identifyTransactionType(txt);
-
     const description = txt.slice(0, 220).replace(/\s+/g, " ").trim();
+    const meta = guessTransactionMeta(txt);
 
-    if (!amount && !description) return null;
     return {
-        amount: amount || 0,
+        amount: classification.amount,
         type,
-        date: date ?? m.receivedAt,
+        date,
         description: description || undefined,
-        tags: guessTagsFromText(txt),
+        category: meta.category,
+        paymentMethod: meta.paymentMethod,
+        tags: meta.tags,
     };
 }
 
-function guessTagsFromText(txt: string): string[] {
-    const tags: string[] = [];
-    const lc = txt.toLowerCase();
-    if (lc.includes("grocery") || lc.includes("groceries") || lc.includes("supermarket")) tags.push("grocery");
-    if (lc.includes("rent")) tags.push("rent");
-    if (lc.includes("uber") || lc.includes("ola") || lc.includes("taxi")) tags.push("transport");
-    if (lc.includes("movie") || lc.includes("cinema")) tags.push("entertainment");
-    if (lc.includes("amazon") || lc.includes("flipkart")) tags.push("shopping");
-    return tags.slice(0, 4);
-}
-
-/* --- styles --- */
 const styles = StyleSheet.create({
-    safe: { flex: 1, backgroundColor: "#0f172a" },
-    header: { padding: 14, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-    title: { color: "#fff", fontSize: 18, fontWeight: "900" },
-    refresh: { backgroundColor: "#083344", paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10 },
-    refreshText: { color: "#a7f3d0", fontWeight: "800" },
-    noteBox: { backgroundColor: "#083344", margin: 12, padding: 12, borderRadius: 8 },
-    noteText: { color: "#cfeeea" },
-
-    center: { flex: 1, justifyContent: "center", alignItems: "center" },
-    empty: { color: "#9ca3af", textAlign: "center", marginTop: 50 },
-
-    card: { backgroundColor: "#fff", borderRadius: 12, padding: 12, marginBottom: 12, marginHorizontal: 12 },
-    address: { color: "#374151", fontWeight: "800", marginBottom: 6 },
-    body: { color: "#111827", marginBottom: 6 },
-    when: { color: "#6b7280", fontSize: 12, marginBottom: 8 },
-
-    parsedRow: { flexDirection: "row", justifyContent: "space-between", marginTop: 4 },
-    parsedCol: { flex: 1, alignItems: "flex-start" },
-    parsedLabel: { color: "#6b7280", fontSize: 12 },
-    parsedValue: { fontWeight: "800", color: "#0f172a" },
-
-    actionsRow: { flexDirection: "row", marginTop: 12, justifyContent: "flex-end" },
-    addBtn: { backgroundColor: "#06b6d4", paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, marginLeft: 8 },
-    addText: { color: "#fff", fontWeight: "800" },
-
-    // NEW styles for detailed-add button
-    addDetailedBtn: { backgroundColor: "#0ea5a4", paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, marginLeft: 8 },
-    addDetailedText: { color: "#fff", fontWeight: "800" },
-
-    ignoreBtn: { backgroundColor: "#f3f4f6", paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, marginLeft: 8 },
-    ignoreText: { color: "#374151", fontWeight: "800" },
+    safe: {
+        flex: 1,
+    },
+    center: {
+        justifyContent: "center",
+        alignItems: "center",
+    },
+    refreshBtn: {
+        width: 38,
+        height: 38,
+        borderRadius: 12,
+        borderWidth: 1,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    noticeCard: {
+        marginHorizontal: 16,
+        marginTop: 12,
+        padding: 12,
+        borderRadius: 14,
+        borderWidth: 1,
+    },
+    noticeText: {
+        fontSize: 13,
+        fontWeight: "600",
+    },
+    listContent: {
+        padding: 16,
+        paddingBottom: 40,
+    },
+    emptyBox: {
+        borderWidth: 1,
+        borderRadius: 18,
+        padding: 32,
+        alignItems: "center",
+        marginTop: 40,
+    },
+    emptyTitle: {
+        fontSize: 16,
+        fontWeight: "800",
+        marginBottom: 4,
+    },
+    emptySub: {
+        fontSize: 13,
+        textAlign: "center",
+    },
+    msgCard: {
+        borderRadius: 18,
+        borderWidth: 1,
+        padding: 16,
+        marginBottom: 12,
+        shadowColor: "#000",
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.04,
+        shadowRadius: 8,
+        elevation: 2,
+    },
+    cardHeader: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 8,
+    },
+    senderBadge: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 8,
+    },
+    senderText: {
+        fontSize: 12,
+        fontWeight: "800",
+    },
+    dateText: {
+        fontSize: 11,
+        fontWeight: "500",
+    },
+    bodyText: {
+        fontSize: 13,
+        lineHeight: 18,
+        marginBottom: 10,
+    },
+    detectedPillRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        borderRadius: 12,
+        borderWidth: 1,
+        padding: 10,
+        marginBottom: 12,
+    },
+    detLabel: {
+        fontSize: 10,
+        fontWeight: "700",
+        letterSpacing: 0.5,
+    },
+    detAmount: {
+        fontSize: 17,
+        fontWeight: "900",
+        marginTop: 2,
+    },
+    typePill: {
+        paddingHorizontal: 10,
+        paddingVertical: 5,
+        borderRadius: 8,
+    },
+    typePillText: {
+        fontSize: 11,
+        fontWeight: "800",
+    },
+    actionsRow: {
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+    },
+    addBtn: {
+        paddingVertical: 10,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+    },
+    addBtnText: {
+        color: "#FFFFFF",
+        fontWeight: "800",
+        fontSize: 13,
+    },
+    editBtn: {
+        paddingVertical: 10,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+    },
+    editBtnText: {
+        fontWeight: "700",
+        fontSize: 13,
+    },
+    ignoreBtn: {
+        paddingVertical: 10,
+        paddingHorizontal: 12,
+    },
+    ignoreBtnText: {
+        fontWeight: "600",
+        fontSize: 13,
+    },
 });

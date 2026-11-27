@@ -13,6 +13,8 @@ import { addDoc, collection, doc, serverTimestamp } from "firebase/firestore";
 import { useEffect, useRef } from "react";
 import { NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from "react-native";
 import { db } from "../firebase";
+import { extractDateTimeFromMessage } from "./dateParser";
+import { classifySmS, guessTransactionMeta } from "./smsClassifier";
 import { identifyTransactionType } from "./transactionType";
 
 export type IncomingTransaction = {
@@ -23,6 +25,7 @@ export type IncomingTransaction = {
     amount: number;
     type: "debit" | "credit";
     receivedAt: Date;
+    date: Date;
 };
 
 type RawEvent = {
@@ -39,14 +42,6 @@ type PendingAdd = {
     date: string;
     msgId: string;
 };
-
-function parseAmount(txt: string): number {
-    const m =
-        txt.match(/(?:₹|Rs\.?|INR\s?)\s?([\d,]+(?:\.\d+)?)/i) ||
-        txt.match(/([0-9]{1,3}(?:,[0-9]{3})*(?:\.\d+)?)(?!\S)/);
-    if (!m) return 0;
-    return parseFloat((m[1] || m[0]).replace(/,/g, "")) || 0;
-}
 
 export function useSmsListener(
     onTransaction: (txn: IncomingTransaction) => void,
@@ -70,12 +65,40 @@ export function useSmsListener(
         let smsSub: { remove: () => void } | null = null;
         let syncSub: { remove: () => void } | null = null;
 
+        // Merge background ignored IDs from native SharedPreferences into AsyncStorage
+        async function syncBackgroundIgnoredIds() {
+            try {
+                if (typeof SmsListener.getBackgroundIgnoredIds !== "function") return;
+                const rawBg = await SmsListener.getBackgroundIgnoredIds();
+                const bgMap: Record<string, boolean> = JSON.parse(rawBg || "{}");
+                const bgKeys = Object.keys(bgMap);
+                if (bgKeys.length === 0) return;
+
+                const rawIgnored = await AsyncStorage.getItem("messages_ignored_v1");
+                const ignoredMap: Record<string, boolean> = rawIgnored ? JSON.parse(rawIgnored) : {};
+                let changed = false;
+                for (const key of bgKeys) {
+                    if (bgMap[key] && !ignoredMap[key]) {
+                        ignoredMap[key] = true;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    await AsyncStorage.setItem("messages_ignored_v1", JSON.stringify(ignoredMap));
+                }
+            } catch (err) {
+                console.warn("[Spendly] Failed to sync background ignored IDs:", err);
+            }
+        }
+
         // Sync pending transactions saved by background notification action
         async function syncPendingAdds() {
             const email = userEmailRef.current;
             if (!email) return;
 
             try {
+                await syncBackgroundIgnoredIds();
+
                 if (typeof SmsListener.getPendingAdds !== "function") return;
                 const rawJson = await SmsListener.getPendingAdds();
                 const pendingList: PendingAdd[] = JSON.parse(rawJson || "[]");
@@ -88,28 +111,49 @@ export function useSmsListener(
                 const rawIgnored = await AsyncStorage.getItem("messages_ignored_v1");
                 const ignoredMap: Record<string, boolean> = rawIgnored ? JSON.parse(rawIgnored) : {};
 
-                for (const item of pendingList) {
-                    await addDoc(expensesRef, {
-                        date: item.date || new Date().toISOString(),
-                        amount: item.amount,
-                        type: item.type,
-                        description: `${item.sender}: ${item.body.slice(0, 160)}`,
-                        category: "Uncategorized",
-                        paymentMethod: null,
-                        tags: [],
-                        createdAt: serverTimestamp(),
-                        meta: { fromBackgroundNotification: true, sender: item.sender },
-                    });
+                const failedItems: PendingAdd[] = [];
+                let syncedCount = 0;
 
-                    // Mark as ignored so it doesn't show in Messages screen
-                    if (item.msgId) {
-                        ignoredMap[item.msgId] = true;
+                for (const item of pendingList) {
+                    try {
+                        const fallbackDate = extractDateTimeFromMessage(item.body, new Date());
+                        const itemDate = item.date ? item.date : fallbackDate.toISOString();
+                        const meta = guessTransactionMeta(item.body);
+
+                        await addDoc(expensesRef, {
+                            date: itemDate,
+                            amount: item.amount,
+                            type: item.type,
+                            description: `${item.sender}: ${item.body.slice(0, 160)}`,
+                            category: meta.category,
+                            paymentMethod: meta.paymentMethod,
+                            tags: meta.tags,
+                            createdAt: serverTimestamp(),
+                            meta: { fromBackgroundNotification: true, sender: item.sender },
+                        });
+
+                        // Mark as ignored so it doesn't show in Messages screen
+                        if (item.msgId) {
+                            ignoredMap[item.msgId] = true;
+                        }
+                        syncedCount++;
+                    } catch (itemErr) {
+                        console.warn("[Spendly] Failed to sync individual background item:", itemErr);
+                        failedItems.push(item);
                     }
                 }
 
                 await AsyncStorage.setItem("messages_ignored_v1", JSON.stringify(ignoredMap));
-                await SmsListener.clearPendingAdds();
-                console.log(`[Spendly] Successfully synced ${pendingList.length} background transaction(s).`);
+
+                if (failedItems.length === 0) {
+                    await SmsListener.clearPendingAdds();
+                } else if (typeof SmsListener.setPendingAdds === "function") {
+                    await SmsListener.setPendingAdds(JSON.stringify(failedItems));
+                }
+
+                if (syncedCount > 0) {
+                    console.log(`[Spendly] Successfully synced ${syncedCount} background transaction(s).`);
+                }
             } catch (err) {
                 console.warn("[Spendly] Failed to sync background adds:", err);
             }
@@ -152,16 +196,28 @@ export function useSmsListener(
                 smsSub = emitter.addListener("onSmsReceived", (event: RawEvent) => {
                     try {
                         if (!event || !event.body) return;
-                        const amount = parseAmount(event.body);
-                        if (!amount) return;
+
+                        // Use the robust classifier — rejects OTPs, promos, reminders, etc.
+                        const classification = classifySmS(event.body);
+                        if (!classification.isTransaction || classification.amount <= 0) {
+                            console.log(
+                                `[Spendly] SMS rejected by classifier: ${classification.rejectionReason}`,
+                                event.sender
+                            );
+                            return;
+                        }
+
+                        const receivedDate = new Date(event.receivedAt || Date.now());
+                        const parsedDate = extractDateTimeFromMessage(event.body, receivedDate);
 
                         const txn: IncomingTransaction = {
                             id: `${event.sender}_${event.receivedAt}`,
                             sender: event.sender,
                             body: event.body,
-                            amount,
+                            amount: classification.amount,
                             type: identifyTransactionType(event.body),
-                            receivedAt: new Date(event.receivedAt || Date.now()),
+                            receivedAt: receivedDate,
+                            date: parsedDate,
                         };
                         onTransactionRef.current(txn);
                     } catch (err) {

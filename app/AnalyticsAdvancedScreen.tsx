@@ -25,6 +25,7 @@ import { G, Path, Svg, Text as SvgText } from "react-native-svg";
 import { useAuth } from "./AuthProvider";
 import { db } from "./firebase";
 import { formatIndianCurrency } from "./utils/format";
+import { parseExpenseDate } from "./utils/dateParser";
 // Date picker
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -96,15 +97,7 @@ export default function AnalyticsAdvancedScreen() {
                 const list = snap.docs.map((d) => {
                     const data = d.data() as any;
                     const createdAt = data.createdAt;
-                    const dateField = data.date
-                        ? typeof data.date === "string"
-                            ? new Date(data.date)
-                            : createdAt?.toDate
-                                ? createdAt.toDate()
-                                : new Date(data.date)
-                        : createdAt?.toDate
-                            ? createdAt.toDate()
-                            : new Date();
+                    const dateField = parseExpenseDate(data.date, data.createdAt);
                     return {
                         id: d.id,
                         date: dateField,

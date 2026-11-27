@@ -1,16 +1,5 @@
-/**
- * SmsTransactionPopup
- *
- * An in-app bottom-sheet style popup that appears when a new SMS transaction
- * is detected. Shows amount, type, sender, and snippet of the message, with
- * three action buttons:
- *   • Add        – saves the entry directly with basic details
- *   • Add Details – navigates to AddExpenseScreen with prefilled fields
- *   • Ignore     – dismisses the popup without adding (the SMS remains visible
- *                  in the Messages Inbox screen)
- */
-
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { router } from "expo-router";
 import { addDoc, collection, doc, serverTimestamp } from "firebase/firestore";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -21,11 +10,13 @@ import {
     TouchableOpacity,
     View,
 } from "react-native";
-import { router } from "expo-router";
 import { useAuth } from "../AuthProvider";
 import { db } from "../firebase";
-import { IncomingTransaction } from "../utils/useSmsListener";
+import { useTheme } from "../theme";
+import { extractDateTimeFromMessage } from "../utils/dateParser";
 import { formatIndianCurrency } from "../utils/format";
+import { guessTransactionMeta } from "../utils/smsClassifier";
+import { IncomingTransaction } from "../utils/useSmsListener";
 
 const ADDED_KEY = "sms_popup_added_v1";
 
@@ -36,22 +27,22 @@ type Props = {
 
 export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
     const { user } = useAuth();
+    const { theme } = useTheme();
     const [saving, setSaving] = useState(false);
     const slideY = useRef(new Animated.Value(300)).current;
     const opacity = useRef(new Animated.Value(0)).current;
 
-    // Animate in when transaction changes
     useEffect(() => {
         if (transaction) {
             Animated.parallel([
                 Animated.timing(slideY, {
                     toValue: 0,
-                    duration: 320,
+                    duration: 280,
                     useNativeDriver: true,
                 }),
                 Animated.timing(opacity, {
                     toValue: 1,
-                    duration: 240,
+                    duration: 220,
                     useNativeDriver: true,
                 }),
             ]).start();
@@ -59,12 +50,12 @@ export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
             Animated.parallel([
                 Animated.timing(slideY, {
                     toValue: 300,
-                    duration: 220,
+                    duration: 200,
                     useNativeDriver: true,
                 }),
                 Animated.timing(opacity, {
                     toValue: 0,
-                    duration: 180,
+                    duration: 160,
                     useNativeDriver: true,
                 }),
             ]).start();
@@ -73,8 +64,8 @@ export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
 
     const dismiss = useCallback(() => {
         Animated.parallel([
-            Animated.timing(slideY, { toValue: 300, duration: 220, useNativeDriver: true }),
-            Animated.timing(opacity, { toValue: 0, duration: 180, useNativeDriver: true }),
+            Animated.timing(slideY, { toValue: 300, duration: 200, useNativeDriver: true }),
+            Animated.timing(opacity, { toValue: 0, duration: 160, useNativeDriver: true }),
         ]).start(() => onDismiss());
     }, [onDismiss]);
 
@@ -85,7 +76,6 @@ export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
             existing[txn.id] = true;
             await AsyncStorage.setItem(ADDED_KEY, JSON.stringify(existing));
 
-            // Also mark as ignored in MessagesInboxScreen so it won't be suggested again
             const rawIgnored = await AsyncStorage.getItem("messages_ignored_v1");
             const ignoredMap: Record<string, boolean> = rawIgnored ? JSON.parse(rawIgnored) : {};
             ignoredMap[txn.id] = true;
@@ -101,14 +91,16 @@ export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
         try {
             const userKey = encodeURIComponent(user.email);
             const expensesRef = collection(doc(db, "users", userKey), "expenses");
+            const targetDate = transaction.date || extractDateTimeFromMessage(transaction.body, transaction.receivedAt);
+            const meta = guessTransactionMeta(transaction.body);
             await addDoc(expensesRef, {
-                date: transaction.receivedAt.toISOString(),
+                date: targetDate.toISOString(),
                 amount: transaction.amount,
                 type: transaction.type,
                 description: `${transaction.sender}: ${transaction.body.slice(0, 160)}`,
-                category: "Uncategorized",
-                paymentMethod: null,
-                tags: [],
+                category: meta.category,
+                paymentMethod: meta.paymentMethod,
+                tags: meta.tags,
                 createdAt: serverTimestamp(),
                 meta: { fromSmsListener: true, sender: transaction.sender },
             });
@@ -124,98 +116,113 @@ export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
     async function handleAddDetails() {
         if (!transaction) return;
         const currentTxn = transaction;
+        const targetDate = currentTxn.date || extractDateTimeFromMessage(currentTxn.body, currentTxn.receivedAt);
+        const meta = guessTransactionMeta(currentTxn.body);
         const prefill = {
             amount: currentTxn.amount,
             type: currentTxn.type,
-            date: currentTxn.receivedAt.toISOString(),
+            date: targetDate.toISOString(),
             description: `${currentTxn.sender}: ${currentTxn.body.slice(0, 180)}`,
+            category: meta.category,
+            paymentMethod: meta.paymentMethod,
+            tags: meta.tags,
             source: "sms_listener",
             messageId: currentTxn.id,
         };
         await markAdded(currentTxn);
         dismiss();
-        // slight delay so the popup animates out before navigation
         setTimeout(() => {
-            router.push(`/AddExpenseScreen?prefill=${encodeURIComponent(JSON.stringify(prefill))}`);
+            router.push(`/AddExpenseScreen?prefill=${encodeURIComponent(JSON.stringify(prefill))}` as any);
         }, 250);
     }
 
-    function handleIgnore() {
+    async function handleIgnore() {
+        if (transaction) {
+            await markAdded(transaction);
+        }
         dismiss();
     }
 
     if (!transaction) return null;
 
     const isCredit = transaction.type === "credit";
-    const typeColor = isCredit ? "#10b981" : "#ef4444";
+    const typeColor = isCredit ? theme.colors.emerald : theme.colors.rose;
     const typeLabel = isCredit ? "🟢 Credit (Income)" : "🔴 Debit (Expense)";
 
     return (
         <Animated.View style={[styles.overlay, { opacity }]} pointerEvents="box-none">
-            {/* Tap outside to ignore */}
             <Pressable style={StyleSheet.absoluteFill} onPress={handleIgnore} />
 
-            <Animated.View style={[styles.sheet, { transform: [{ translateY: slideY }] }]}>
-                {/* Handle bar */}
+            <Animated.View
+                style={[
+                    styles.sheet,
+                    {
+                        backgroundColor: theme.colors.card,
+                        borderColor: theme.colors.cardBorder,
+                        transform: [{ translateY: slideY }],
+                    },
+                ]}
+            >
                 <View style={styles.handle} />
 
-                {/* Header */}
                 <View style={styles.headerRow}>
-                    <Text style={styles.headerIcon}>📩</Text>
-                    <View style={{ flex: 1 }}>
-                        <Text style={styles.headerTitle}>Transaction Detected</Text>
-                        <Text style={styles.headerSender} numberOfLines={1}>{transaction.sender}</Text>
+                    <View style={[styles.iconWrap, { backgroundColor: theme.colors.primaryGlow }]}>
+                        <Text style={{ fontSize: 20 }}>📩</Text>
                     </View>
-                    <View style={[styles.typeBadge, { backgroundColor: typeColor + "22" }]}>
+                    <View style={{ flex: 1 }}>
+                        <Text style={[styles.headerTitle, { color: theme.colors.text }]}>Transaction Detected</Text>
+                        <Text style={[styles.headerSender, { color: theme.colors.muted }]} numberOfLines={1}>
+                            {transaction.sender} • {(transaction.date || transaction.receivedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        </Text>
+                    </View>
+                    <View style={[styles.typeBadge, { backgroundColor: typeColor + "18" }]}>
                         <Text style={[styles.typeBadgeText, { color: typeColor }]}>{typeLabel}</Text>
                     </View>
                 </View>
 
                 {/* Amount */}
                 <View style={styles.amountRow}>
-                    <Text style={[styles.amountSymbol, { color: typeColor }]}>
-                        {isCredit ? "+" : "-"}₹
-                    </Text>
                     <Text style={[styles.amountValue, { color: typeColor }]}>
-                        {formatIndianCurrency(transaction.amount, 2)}
+                        {isCredit ? "+" : "-"}₹{formatIndianCurrency(transaction.amount, 2)}
                     </Text>
                 </View>
 
-                {/* Message snippet */}
-                <Text style={styles.bodySnippet} numberOfLines={3}>
-                    {transaction.body}
-                </Text>
+                {/* Snippet */}
+                <View style={[styles.snippetBox, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                    <Text style={[styles.bodySnippet, { color: theme.colors.textSecondary }]} numberOfLines={3}>
+                        {transaction.body}
+                    </Text>
+                </View>
 
-                {/* Action buttons */}
+                {/* Actions */}
                 <View style={styles.actions}>
                     <TouchableOpacity
-                        style={[styles.btn, styles.btnAdd, saving && { opacity: 0.6 }]}
+                        activeOpacity={0.85}
+                        style={[styles.btn, { backgroundColor: theme.colors.primary }, saving && { opacity: 0.6 }]}
                         onPress={handleAdd}
                         disabled={saving}
                     >
-                        <Text style={styles.btnAddText}>{saving ? "Adding..." : "✅ Add"}</Text>
+                        <Text style={styles.btnPrimaryText}>{saving ? "Adding..." : "Quick Add"}</Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
-                        style={[styles.btn, styles.btnDetails]}
+                        activeOpacity={0.8}
+                        style={[styles.btn, { backgroundColor: theme.colors.surfaceElevated }]}
                         onPress={handleAddDetails}
                         disabled={saving}
                     >
-                        <Text style={styles.btnDetailsText}>✏️ Add Details</Text>
+                        <Text style={[styles.btnSecondaryText, { color: theme.colors.text }]}>Add Details</Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
-                        style={[styles.btn, styles.btnIgnore]}
+                        activeOpacity={0.8}
+                        style={styles.ignoreBtn}
                         onPress={handleIgnore}
                         disabled={saving}
                     >
-                        <Text style={styles.btnIgnoreText}>✖ Ignore</Text>
+                        <Text style={[styles.ignoreText, { color: theme.colors.muted }]}>Ignore</Text>
                     </TouchableOpacity>
                 </View>
-
-                <Text style={styles.note}>
-                    "Ignore" only skips adding — you can still view this in the Messages screen.
-                </Text>
             </Animated.View>
         </Animated.View>
     );
@@ -229,14 +236,16 @@ const styles = StyleSheet.create({
         right: 0,
         top: 0,
         justifyContent: "flex-end",
-        backgroundColor: "rgba(0,0,0,0.45)",
+        backgroundColor: "rgba(0, 0, 0, 0.45)",
         zIndex: 9999,
         elevation: 20,
     },
     sheet: {
-        backgroundColor: "#fff",
         borderTopLeftRadius: 24,
         borderTopRightRadius: 24,
+        borderTopWidth: 1,
+        borderLeftWidth: 1,
+        borderRightWidth: 1,
         paddingHorizontal: 20,
         paddingTop: 12,
         paddingBottom: 36,
@@ -247,69 +256,90 @@ const styles = StyleSheet.create({
         elevation: 20,
     },
     handle: {
-        width: 42,
+        width: 38,
         height: 4,
-        borderRadius: 99,
-        backgroundColor: "#d1d5db",
+        borderRadius: 2,
+        backgroundColor: "rgba(148, 163, 184, 0.4)",
         alignSelf: "center",
         marginBottom: 16,
     },
     headerRow: {
         flexDirection: "row",
         alignItems: "center",
+        gap: 12,
         marginBottom: 14,
-        gap: 10,
     },
-    headerIcon: { fontSize: 28, marginRight: 6 },
-    headerTitle: { fontSize: 15, fontWeight: "900", color: "#111827" },
-    headerSender: { fontSize: 12, color: "#6b7280", marginTop: 2 },
+    iconWrap: {
+        width: 40,
+        height: 40,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    headerTitle: {
+        fontSize: 15,
+        fontWeight: "800",
+    },
+    headerSender: {
+        fontSize: 12,
+        fontWeight: "500",
+        marginTop: 1,
+    },
     typeBadge: {
         paddingHorizontal: 10,
-        paddingVertical: 4,
+        paddingVertical: 5,
         borderRadius: 999,
     },
-    typeBadgeText: { fontSize: 11, fontWeight: "800" },
-
-    amountRow: {
-        flexDirection: "row",
-        alignItems: "flex-end",
-        marginBottom: 12,
+    typeBadgeText: {
+        fontSize: 11,
+        fontWeight: "700",
     },
-    amountSymbol: { fontSize: 24, fontWeight: "900", marginBottom: 2 },
-    amountValue: { fontSize: 38, fontWeight: "900", letterSpacing: -1 },
-
+    amountRow: {
+        alignItems: "center",
+        marginVertical: 10,
+    },
+    amountValue: {
+        fontSize: 34,
+        fontWeight: "900",
+        letterSpacing: -0.5,
+    },
+    snippetBox: {
+        borderRadius: 12,
+        borderWidth: 1,
+        padding: 12,
+        marginBottom: 16,
+    },
     bodySnippet: {
         fontSize: 12,
-        color: "#374151",
-        backgroundColor: "#f3f4f6",
-        borderRadius: 8,
-        padding: 10,
         lineHeight: 18,
-        marginBottom: 20,
     },
-
     actions: {
         flexDirection: "row",
+        alignItems: "center",
         gap: 10,
-        marginBottom: 12,
     },
     btn: {
         flex: 1,
         paddingVertical: 13,
         borderRadius: 12,
         alignItems: "center",
+        justifyContent: "center",
     },
-    btnAdd: { backgroundColor: "#10b981" },
-    btnAddText: { color: "#fff", fontWeight: "800", fontSize: 13 },
-    btnDetails: { backgroundColor: "#2563eb" },
-    btnDetailsText: { color: "#fff", fontWeight: "800", fontSize: 13 },
-    btnIgnore: { backgroundColor: "#f3f4f6" },
-    btnIgnoreText: { color: "#6b7280", fontWeight: "800", fontSize: 13 },
-
-    note: {
-        fontSize: 11,
-        color: "#9ca3af",
-        textAlign: "center",
-        lineHeight: 16,
+    btnPrimaryText: {
+        color: "#FFFFFF",
+        fontWeight: "800",
+        fontSize: 14,
+    },
+    btnSecondaryText: {
+        fontWeight: "700",
+        fontSize: 14,
+    },
+    ignoreBtn: {
+        paddingVertical: 13,
+        paddingHorizontal: 12,
+    },
+    ignoreText: {
+        fontSize: 13,
+        fontWeight: "600",
     },
 });
