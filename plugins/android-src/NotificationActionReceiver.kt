@@ -17,6 +17,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val ACTION_IGNORE = "com.sai_rohit.Spendly.ACTION_IGNORE"
         const val PREFS_NAME = "spendly_sms_sync"
         const val KEY_PENDING_ADDS = "pending_auto_adds_v1"
+        const val KEY_PENDING_DETAILS = "pending_details_v1"
         const val KEY_IGNORED_IDS = "messages_ignored_v1"
         private const val TAG = "NotificationAction"
     }

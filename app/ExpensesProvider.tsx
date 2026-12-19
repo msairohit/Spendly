@@ -4,6 +4,17 @@ import { useAuth } from "./AuthProvider";
 import { db } from "./firebase";
 import { parseExpenseDate } from "./utils/dateParser";
 
+export type ExpenseMeta = {
+    rawSmsBody?: string;
+    sender?: string;
+    smsTimestamp?: string;
+    messageBodySnippet?: string;
+    fromSmsListener?: boolean;
+    fromBackgroundNotification?: boolean;
+    fromMessageId?: string;
+    [key: string]: any;
+};
+
 export type Expense = {
     id: string;
     date: Date;
@@ -15,6 +26,7 @@ export type Expense = {
     tags: string[];
     photoUri?: string | null;
     createdAt?: any;
+    meta?: ExpenseMeta | null;
 };
 
 type ExpensesContextType = {
@@ -61,6 +73,7 @@ export const ExpensesProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                         tags: Array.isArray(data.tags) ? data.tags : [],
                         photoUri: data.photoUri || null,
                         createdAt: data.createdAt,
+                        meta: data.meta || null,
                     };
                 });
                 setExpenses(list);

@@ -1,5 +1,6 @@
 package com.sai_rohit.Spendly
 
+import android.app.NotificationManager
 import android.content.Context
 import android.util.Log
 import com.facebook.react.bridge.Arguments
@@ -101,6 +102,45 @@ class SmsListenerModule(private val reactContext: ReactApplicationContext) :
             promise.resolve(raw)
         } catch (e: Exception) {
             promise.reject("ERR_IGNORED_IDS", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun getPendingDetails(detailsId: String, promise: Promise) {
+        try {
+            val prefs = reactContext.getSharedPreferences(NotificationActionReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(NotificationActionReceiver.KEY_PENDING_DETAILS, "{}") ?: "{}"
+            val map = JSONObject(raw)
+            val item = map.optJSONObject(detailsId)
+            promise.resolve(item?.toString())
+        } catch (e: Exception) {
+            promise.reject("ERR_PENDING_DETAILS", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun removePendingDetails(detailsId: String, promise: Promise) {
+        try {
+            val prefs = reactContext.getSharedPreferences(NotificationActionReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(NotificationActionReceiver.KEY_PENDING_DETAILS, "{}") ?: "{}"
+            val map = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+            map.remove(detailsId)
+            prefs.edit().putString(NotificationActionReceiver.KEY_PENDING_DETAILS, map.toString()).apply()
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("ERR_REMOVE_PENDING_DETAILS", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun cancelNotification(notificationId: Int) {
+        try {
+            if (notificationId != 0) {
+                val nm = reactContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(notificationId)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to cancel notification $notificationId: ${e.message}")
         }
     }
 

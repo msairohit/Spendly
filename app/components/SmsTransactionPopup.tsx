@@ -15,7 +15,8 @@ import { db } from "../firebase";
 import { useTheme } from "../theme";
 import { extractDateTimeFromMessage } from "../utils/dateParser";
 import { formatIndianCurrency } from "../utils/format";
-import { guessTransactionMeta } from "../utils/smsClassifier";
+import { setPendingPrefill } from "../utils/prefillStore";
+import { extractMerchantName, guessTransactionMeta } from "../utils/smsClassifier";
 import { IncomingTransaction } from "../utils/useSmsListener";
 
 const ADDED_KEY = "sms_popup_added_v1";
@@ -93,16 +94,22 @@ export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
             const expensesRef = collection(doc(db, "users", userKey), "expenses");
             const targetDate = transaction.date || extractDateTimeFromMessage(transaction.body, transaction.receivedAt);
             const meta = guessTransactionMeta(transaction.body);
+            const merchant = extractMerchantName(transaction.body, transaction.sender);
             await addDoc(expensesRef, {
                 date: targetDate.toISOString(),
                 amount: transaction.amount,
                 type: transaction.type,
-                description: `${transaction.sender}: ${transaction.body.slice(0, 160)}`,
+                description: merchant,
                 category: meta.category,
                 paymentMethod: meta.paymentMethod,
                 tags: meta.tags,
                 createdAt: serverTimestamp(),
-                meta: { fromSmsListener: true, sender: transaction.sender },
+                meta: {
+                    fromSmsListener: true,
+                    sender: transaction.sender,
+                    rawSmsBody: transaction.body,
+                    smsTimestamp: transaction.receivedAt.toISOString(),
+                },
             });
             await markAdded(transaction);
             dismiss();
@@ -118,21 +125,29 @@ export default function SmsTransactionPopup({ transaction, onDismiss }: Props) {
         const currentTxn = transaction;
         const targetDate = currentTxn.date || extractDateTimeFromMessage(currentTxn.body, currentTxn.receivedAt);
         const meta = guessTransactionMeta(currentTxn.body);
+        const merchant = extractMerchantName(currentTxn.body, currentTxn.sender);
         const prefill = {
             amount: currentTxn.amount,
             type: currentTxn.type,
             date: targetDate.toISOString(),
-            description: `${currentTxn.sender}: ${currentTxn.body.slice(0, 180)}`,
+            description: merchant,
             category: meta.category,
             paymentMethod: meta.paymentMethod,
             tags: meta.tags,
             source: "sms_listener",
             messageId: currentTxn.id,
+            meta: {
+                fromSmsListener: true,
+                sender: currentTxn.sender,
+                rawSmsBody: currentTxn.body,
+                smsTimestamp: currentTxn.receivedAt.toISOString(),
+            },
         };
+        const prefillId = setPendingPrefill(prefill);
         await markAdded(currentTxn);
         dismiss();
         setTimeout(() => {
-            router.push(`/AddExpenseScreen?prefill=${encodeURIComponent(JSON.stringify(prefill))}` as any);
+            router.push(`/AddExpenseScreen?prefillId=${prefillId}` as any);
         }, 250);
     }
 

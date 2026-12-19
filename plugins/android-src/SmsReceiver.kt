@@ -123,16 +123,41 @@ class SmsReceiver : BroadcastReceiver() {
         )
 
         // ── Action 2: Add Details (Deep Link into AddExpenseScreen) ───────────
-        val prefillObj = JSONObject().apply {
-            put("amount", amount)
-            put("type", type)
-            put("date", isoDate)
-            put("description", "$sender: ${body.take(180)}")
-            put("source", "sms_listener")
-            put("messageId", msgId)
+        // Persist full transaction + raw SMS in SharedPreferences and pass only a
+        // URL-safe ID in the deep link so special chars (%, &, #, +) never break routing.
+        val pendingDetailsId = "details_${timestamp}_${notificationId}"
+        try {
+            val prefs = context.getSharedPreferences(NotificationActionReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+            val rawMap = prefs.getString(NotificationActionReceiver.KEY_PENDING_DETAILS, "{}") ?: "{}"
+            val detailsMap = try { JSONObject(rawMap) } catch (_: Exception) { JSONObject() }
+
+            // Trim oldest entries if map grows beyond 25 items
+            val keys = detailsMap.keys()
+            val keyList = mutableListOf<String>()
+            while (keys.hasNext()) keyList.add(keys.next())
+            if (keyList.size >= 25) {
+                for (i in 0 until (keyList.size - 24)) {
+                    detailsMap.remove(keyList[i])
+                }
+            }
+
+            val detailsObj = JSONObject().apply {
+                put("amount", amount)
+                put("type", type)
+                put("sender", sender)
+                put("body", body)
+                put("date", isoDate)
+                put("timestamp", timestamp)
+                put("msgId", msgId)
+                put("notificationId", notificationId)
+            }
+            detailsMap.put(pendingDetailsId, detailsObj)
+            prefs.edit().putString(NotificationActionReceiver.KEY_PENDING_DETAILS, detailsMap.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save pending details: ${e.message}")
         }
-        val encodedPrefill = URLEncoder.encode(prefillObj.toString(), "UTF-8")
-        val deepLinkUri = Uri.parse("spendly://AddExpenseScreen?prefill=$encodedPrefill")
+
+        val deepLinkUri = Uri.parse("spendly://AddExpenseScreen?pendingDetailsId=$pendingDetailsId")
 
         val detailsIntent = Intent(Intent.ACTION_VIEW, deepLinkUri).apply {
             setPackage(context.packageName)

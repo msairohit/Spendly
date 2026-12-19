@@ -11,20 +11,21 @@ import { identifyTransactionType } from "./transactionType";
 let pass = 0;
 let fail = 0;
 
-function test(name: string, body: string, expected: { isTransaction: boolean; type?: "debit" | "credit" }) {
+function test(name: string, body: string, expected: { isTransaction: boolean; type?: "debit" | "credit"; amount?: number }) {
     const result = classifySmS(body);
     const type = result.isTransaction ? identifyTransactionType(body) : undefined;
     const txnMatch = result.isTransaction === expected.isTransaction;
     const typeMatch = !expected.type || type === expected.type;
+    const amtMatch = expected.amount === undefined || Math.abs(result.amount - expected.amount) < 0.001;
 
-    if (txnMatch && typeMatch) {
+    if (txnMatch && typeMatch && amtMatch) {
         pass++;
         console.log(`  ✅ ${name}`);
     } else {
         fail++;
         console.log(`  ❌ ${name}`);
         console.log(`     Body: ${body.slice(0, 120)}`);
-        console.log(`     Expected: txn=${expected.isTransaction}${expected.type ? ` type=${expected.type}` : ""}`);
+        console.log(`     Expected: txn=${expected.isTransaction}${expected.type ? ` type=${expected.type}` : ""}${expected.amount !== undefined ? ` amt=${expected.amount}` : ""}`);
         console.log(`     Got:      txn=${result.isTransaction} amt=${result.amount}${type ? ` type=${type}` : ""} reason=${result.rejectionReason || "accepted"}`);
     }
 }
@@ -156,7 +157,19 @@ test("Txn with T&C text",
 
 test("Subscription charge (actual debit)",
     "Rs.499 debited for your Netflix subscription from A/C XX1234. Ref 12345.",
-    { isTransaction: true, type: "debit" });
+    { isTransaction: true, type: "debit", amount: 499 });
+
+test("ICICI unformatted 4-digit decimal (screenshot)",
+    "ICICI Bank Acct XX204 debited for Rs 1108.15 on 29-Nov-26; IRCTC Rail APP credited. UPI:576132306799. Call 18002662 for dispute. SMS BLOCK 204 to 9215676766.",
+    { isTransaction: true, type: "debit", amount: 1108.15 });
+
+test("Unformatted 5-digit integer & decimal",
+    "₹12345.67 debited from A/C XX1234 via UPI.",
+    { isTransaction: true, type: "debit", amount: 12345.67 });
+
+test("Indian comma formatted 6-digit",
+    "INR 1,50,000.50 credited to your A/C XX9876.",
+    { isTransaction: true, type: "credit", amount: 150000.5 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
 console.log(`\n${"═".repeat(60)}`);

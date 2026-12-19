@@ -20,7 +20,7 @@
 // No fallback to bare numbers — this alone kills the "18:54" → ₹54 bug.
 
 const CURRENCY_AMOUNT_RE =
-    /(?:₹|Rs\.?\s?|INR\s?)\s?(\d{1,3}(?:,\d{2,3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/gi;
+    /(?:₹|\b(?:Rs\.?|INR))\s*(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/gi;
 
 export function extractTransactionAmount(text: string): number {
     if (!text) return 0;
@@ -176,7 +176,7 @@ export type TransactionMeta = {
     tags: string[];
 };
 
-const CATEGORY_RULES: Array<{ category: string; pattern: RegExp }> = [
+const CATEGORY_RULES: { category: string; pattern: RegExp }[] = [
     {
         category: "Food",
         pattern: /\b(?:swiggy|zomato|ubereats|dominos|pizza|mcdonald|kfc|burger|starbucks|cafe|coffee|bakery|restaurant|dining|biryani|blinkit|zepto|instamart|bigbasket|grocer(?:y|ies)|supermarket|dmart|milk)\b/i,
@@ -248,4 +248,80 @@ export function guessTransactionMeta(text: string): TransactionMeta {
         paymentMethod,
         tags: tags.slice(0, 4),
     };
+}
+
+// ─── 8. MERCHANT / PAYEE EXTRACTION ───────────────────────────────────────────
+
+const KNOWN_MERCHANTS: { name: string; pattern: RegExp }[] = [
+    { name: "Swiggy", pattern: /\bswiggy\b/i },
+    { name: "Zomato", pattern: /\bzomato\b/i },
+    { name: "Blinkit", pattern: /\bblinkit\b/i },
+    { name: "Zepto", pattern: /\bzepto\b/i },
+    { name: "BigBasket", pattern: /\bbigbasket\b/i },
+    { name: "Uber", pattern: /\buber\b/i },
+    { name: "Ola", pattern: /\bola\b/i },
+    { name: "Rapido", pattern: /\brapido\b/i },
+    { name: "IRCTC", pattern: /\birctc\b/i },
+    { name: "Amazon", pattern: /\bamazon\b/i },
+    { name: "Flipkart", pattern: /\bflipkart\b/i },
+    { name: "Myntra", pattern: /\bmyntra\b/i },
+    { name: "Netflix", pattern: /\bnetflix\b/i },
+    { name: "Spotify", pattern: /\bspotify\b/i },
+    { name: "Apple", pattern: /\bapple\s*store\b/i },
+    { name: "Airtel", pattern: /\bairtel\b/i },
+    { name: "Jio", pattern: /\bjio\b/i },
+    { name: "BookMyShow", pattern: /\bbookmyshow\b/i },
+    { name: "Starbucks", pattern: /\bstarbucks\b/i },
+    { name: "DMart", pattern: /\bdmart\b/i },
+];
+
+function cleanMerchant(raw: string): string {
+    return raw
+        .replace(/\b(?:on|at|via|for|from|ref|upi|imps|neft|rtgs|avl|bal|balance|info|txn)\b.*$/i, "")
+        .replace(/\([^)]*\)/g, "")
+        .replace(/[^\w\s&'.@-]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 40);
+}
+
+/**
+ * Extracts a clean, human-readable merchant/payee name from an SMS.
+ * Falls back to a cleaned sender name if no merchant is found.
+ */
+export function extractMerchantName(text: string, sender?: string): string {
+    const raw = (text || "").replace(/\s+/g, " ").trim();
+
+    // 1. Check known merchants first for crisp naming
+    for (const m of KNOWN_MERCHANTS) {
+        if (m.pattern.test(raw)) {
+            return m.name;
+        }
+    }
+
+    // 2. Pattern-based extraction from common bank SMS templates
+    const patterns: RegExp[] = [
+        /\b(?:paid\s+to|transferred\s+to|sent\s+to|credited\s+to)\s+(?:vpa\s+)?([A-Za-z0-9][A-Za-z0-9\s&'.@-]{1,35}?)(?=\s+(?:on|via|from|for|ref|upi|imps|neft|avl|bal|\d{2}[-/])|[.,;]|$)/i,
+        /\b(?:at|@)\s+([A-Za-z][A-Za-z0-9\s&'.-]{1,35}?)(?=\s+(?:on|via|from|for|ref|upi|avl|bal|\d{2}[-/])|[.,;]|$)/i,
+        /\b(?:received\s+.*?\s+from|by\s+upi\s+from|salary\s+.*?\s+by)\s+([A-Za-z][A-Za-z0-9\s&'.@-]{1,35}?)(?=\s+(?:on|via|in|into|ref|upi|avl|bal|\d{2}[-/])|[.,;]|$)/i,
+        /\b(?:towards)\s+([A-Za-z][A-Za-z0-9\s&'.-]{1,35}?)(?=\s+(?:on|via|ref|avl|bal)|[.,;]|$)/i,
+    ];
+
+    for (const pat of patterns) {
+        const match = raw.match(pat);
+        if (match && match[1]) {
+            const cleaned = cleanMerchant(match[1]);
+            if (cleaned.length >= 2 && !/^(?:your|the|a\/c|account|card|rs|inr)$/i.test(cleaned)) {
+                return cleaned;
+            }
+        }
+    }
+
+    // 3. Fallback to cleaned sender ID (e.g., "BP-HDFCBN-S" -> "HDFCBN")
+    if (sender) {
+        const cleanSender = sender.replace(/^[A-Z]{2}-/i, "").replace(/-[A-Z]$/i, "").trim();
+        if (cleanSender) return `${cleanSender} Transaction`;
+    }
+
+    return "Bank Transaction";
 }

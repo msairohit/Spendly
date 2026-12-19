@@ -3,13 +3,14 @@ import DateTimePicker from "@react-native-community/datetimepicker";
 import { useNavigation, useRoute } from "@react-navigation/native";
 import { router, useLocalSearchParams } from "expo-router";
 import { addDoc, collection, doc, getDoc, serverTimestamp, updateDoc } from "firebase/firestore";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
     ActivityIndicator,
     Alert,
     Animated,
     Image,
     KeyboardAvoidingView,
+    NativeModules,
     Platform,
     Pressable,
     ScrollView,
@@ -30,6 +31,9 @@ import {
 } from "./components/Icons";
 import { db } from "./firebase";
 import { useTheme } from "./theme";
+import { extractDateTimeFromMessage } from "./utils/dateParser";
+import { getPendingPrefill, removePendingPrefill } from "./utils/prefillStore";
+import { extractMerchantName, guessTransactionMeta } from "./utils/smsClassifier";
 
 const CATEGORIES = [
     { name: "Food", emoji: "🍔" },
@@ -83,6 +87,11 @@ export default function AddExpenseScreen() {
     const route: any = useRoute?.() ?? {};
     const searchParams = useLocalSearchParams?.() ?? {};
     const prefillQuery = (searchParams as any).prefill as string | undefined;
+    const prefillId = (searchParams as any).prefillId as string | undefined;
+    const pendingDetailsId = (searchParams as any).pendingDetailsId as string | undefined;
+    const resolvedPrefillRef = useRef<any>(null);
+    const hasIncomingPrefill = Boolean(pendingDetailsId || prefillId || route?.params?.prefill || prefillQuery);
+    const [loadingPrefill, setLoadingPrefill] = useState(hasIncomingPrefill);
 
     useEffect(() => {
         let mounted = true;
@@ -107,16 +116,60 @@ export default function AddExpenseScreen() {
             }
         }
 
+        async function resolvePendingNotificationDetails(detailsId: string) {
+            if (Platform.OS !== "android") return null;
+            const { SmsListener } = NativeModules;
+            if (!SmsListener || typeof SmsListener.getPendingDetails !== "function") return null;
+
+            const rawDetails = await SmsListener.getPendingDetails(detailsId);
+            if (!rawDetails) return null;
+
+            const details = JSON.parse(rawDetails);
+            if (details?.notificationId && typeof SmsListener.cancelNotification === "function") {
+                SmsListener.cancelNotification(Number(details.notificationId));
+            }
+
+            const body = String(details?.body || "");
+            const sender = String(details?.sender || "");
+            const fallbackTs = details?.timestamp ? new Date(Number(details.timestamp)) : new Date();
+            const parsedDate = details?.date ? new Date(details.date) : extractDateTimeFromMessage(body, fallbackTs);
+            const targetDate = !isNaN(parsedDate.getTime()) ? parsedDate : fallbackTs;
+            const meta = guessTransactionMeta(body);
+            const merchant = extractMerchantName(body, sender);
+
+            return {
+                amount: details?.amount,
+                type: details?.type || "debit",
+                date: targetDate.toISOString(),
+                description: merchant,
+                category: meta.category,
+                paymentMethod: meta.paymentMethod,
+                tags: meta.tags,
+                source: "sms_listener",
+                messageId: details?.msgId,
+                meta: {
+                    fromSmsListener: true,
+                    sender,
+                    rawSmsBody: body,
+                    smsTimestamp: fallbackTs.toISOString(),
+                },
+            };
+        }
+
         (async () => {
+            if (hasIncomingPrefill && mounted) setLoadingPrefill(true);
             try {
                 const navPrefill = route?.params?.prefill;
                 let rawPrefill: any = null;
-                if (navPrefill) rawPrefill = navPrefill;
-                else if (prefillQuery) rawPrefill = await resolveStringPrefill(prefillQuery);
+                if (pendingDetailsId) rawPrefill = await resolvePendingNotificationDetails(pendingDetailsId);
+                if (!rawPrefill && prefillId) rawPrefill = getPendingPrefill(prefillId);
+                if (!rawPrefill && navPrefill) rawPrefill = navPrefill;
+                else if (!rawPrefill && prefillQuery) rawPrefill = await resolveStringPrefill(prefillQuery);
 
                 if (!rawPrefill) return;
 
                 const prefill = typeof rawPrefill === "object" ? rawPrefill : rawPrefill;
+                resolvedPrefillRef.current = prefill;
 
                 if (prefill?.id && user?.email) {
                     try {
@@ -161,13 +214,15 @@ export default function AddExpenseScreen() {
                 if (prefill?.photoUri && mounted) setPhotoUri(prefill.photoUri);
             } catch (err) {
                 console.warn("prefill parse error", err);
+            } finally {
+                if (mounted) setLoadingPrefill(false);
             }
         })();
 
         return () => {
             mounted = false;
         };
-    }, [route?.params?.prefill, prefillQuery, user?.email]);
+    }, [route?.params?.prefill, prefillQuery, prefillId, pendingDetailsId, user?.email]);
 
     function onChangeDate(event: any, selected?: Date) {
         setShowDatePicker(false);
@@ -212,7 +267,27 @@ export default function AddExpenseScreen() {
             return;
         }
 
-        const expense = {
+        let incomingMeta: any = resolvedPrefillRef.current?.meta ?? null;
+        if (!incomingMeta) {
+            try {
+                const navPrefill = route?.params?.prefill;
+                if (navPrefill?.meta) incomingMeta = navPrefill.meta;
+                else if (prefillQuery) {
+                    let q = String(prefillQuery);
+                    for (let i = 0; i < 3; i++) {
+                        try {
+                            const parsedQ = JSON.parse(q);
+                            if (parsedQ?.meta) incomingMeta = parsedQ.meta;
+                            break;
+                        } catch {
+                            q = decodeURIComponent(q);
+                        }
+                    }
+                }
+            } catch {}
+        }
+
+        const expense: any = {
             date: date.toISOString(),
             description: description.trim(),
             amount: parseFloat(amount),
@@ -223,6 +298,7 @@ export default function AddExpenseScreen() {
             photoUri,
             createdAt: editingId ? undefined : serverTimestamp(),
             updatedAt: serverTimestamp(),
+            ...(incomingMeta ? { meta: incomingMeta } : {}),
         };
 
         try {
@@ -243,7 +319,7 @@ export default function AddExpenseScreen() {
             }
 
             try {
-                let prefillParam: any = route?.params?.prefill;
+                let prefillParam: any = resolvedPrefillRef.current ?? route?.params?.prefill;
                 if (!prefillParam && prefillQuery) {
                     try {
                         let q = String(prefillQuery);
@@ -302,7 +378,18 @@ export default function AddExpenseScreen() {
                 console.warn("mark message processed error", msgErr);
             }
 
-            router.back();
+            if (prefillId) {
+                removePendingPrefill(prefillId);
+            }
+            if (pendingDetailsId && Platform.OS === "android") {
+                NativeModules.SmsListener?.removePendingDetails?.(pendingDetailsId).catch(() => {});
+            }
+
+            if (router.canGoBack()) {
+                router.back();
+            } else {
+                router.replace("/");
+            }
         } catch (err: any) {
             console.error("Save expense failed", err);
             Alert.alert("Error", err?.message || "Failed to save entry");
@@ -324,6 +411,24 @@ export default function AddExpenseScreen() {
     });
 
     const isEditing = Boolean(editingId || route?.params?.prefill || prefillQuery);
+
+    if (loadingPrefill) {
+        return (
+            <SafeAreaView
+                edges={["top"]}
+                style={[
+                    styles.safe,
+                    {
+                        backgroundColor: theme.colors.background,
+                        justifyContent: "center",
+                        alignItems: "center",
+                    },
+                ]}
+            >
+                <ActivityIndicator size="large" color={theme.colors.primary} />
+            </SafeAreaView>
+        );
+    }
 
     return (
         <SafeAreaView edges={["top"]} style={[styles.safe, { backgroundColor: theme.colors.background }]}>

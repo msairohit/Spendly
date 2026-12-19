@@ -190,7 +190,8 @@ export default function ExpensesScreen() {
             if (f.tag && !(e.tags || []).includes(f.tag)) return false;
             if (f.search) {
                 const s = f.search.toLowerCase();
-                if (!`${e.description} ${e.category} ${e.tags?.join(" ")}`.toLowerCase().includes(s)) return false;
+                const haystack = `${e.description} ${e.category} ${e.tags?.join(" ")} ${e.meta?.rawSmsBody || ""} ${e.meta?.sender || ""}`.toLowerCase();
+                if (!haystack.includes(s)) return false;
             }
             if (f.from) {
                 const fromDate = parseToLocalDate(f.from, false);
@@ -487,6 +488,72 @@ export default function ExpensesScreen() {
                         </TouchableOpacity>
                     );
                 })}
+            </View>
+
+            {/* Inline Search & Quick Filter Pills */}
+            <View style={styles.inlineSearchWrap}>
+                <View style={[styles.inlineSearchBox, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                    <IconSearch size={16} color={theme.colors.muted} />
+                    <TextInput
+                        placeholder="Search merchant, category, or SMS..."
+                        placeholderTextColor={theme.colors.muted}
+                        style={[styles.inlineSearchInput, { color: theme.colors.text }]}
+                        value={filters.search}
+                        onChangeText={(t) => setFilters((s) => ({ ...s, search: t }))}
+                    />
+                    {filters.search ? (
+                        <TouchableOpacity onPress={() => setFilters((s) => ({ ...s, search: "" }))} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                            <IconClose size={14} color={theme.colors.muted} />
+                        </TouchableOpacity>
+                    ) : null}
+                </View>
+
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.quickChipRow}>
+                    {[
+                        {
+                            label: "All",
+                            active: !filters.type && !filters.from && !filters.to,
+                            onPress: () => setFilters((s) => ({ ...s, type: "", from: "", to: "" })),
+                        },
+                        {
+                            label: "This Month",
+                            active:
+                                filters.from === toLocalISO(startOfMonth(new Date())) &&
+                                filters.to === toLocalISO(endOfMonth(new Date())),
+                            onPress: () =>
+                                setFilters((s) => ({
+                                    ...s,
+                                    from: toLocalISO(startOfMonth(new Date())),
+                                    to: toLocalISO(endOfMonth(new Date())),
+                                })),
+                        },
+                        {
+                            label: "🔴 Debits",
+                            active: filters.type === "debit",
+                            onPress: () => setFilters((s) => ({ ...s, type: s.type === "debit" ? "" : "debit" })),
+                        },
+                        {
+                            label: "🟢 Credits",
+                            active: filters.type === "credit",
+                            onPress: () => setFilters((s) => ({ ...s, type: s.type === "credit" ? "" : "credit" })),
+                        },
+                    ].map((chip) => (
+                        <TouchableOpacity
+                            key={chip.label}
+                            activeOpacity={0.8}
+                            onPress={chip.onPress}
+                            style={[
+                                styles.quickChip,
+                                { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder },
+                                chip.active && { backgroundColor: theme.colors.primaryGlow, borderColor: theme.colors.primary },
+                            ]}
+                        >
+                            <Text style={[styles.quickChipText, { color: chip.active ? theme.colors.primary : theme.colors.textSecondary }]}>
+                                {chip.label}
+                            </Text>
+                        </TouchableOpacity>
+                    ))}
+                </ScrollView>
             </View>
 
             {/* Active Filters Pill Bar */}
@@ -967,6 +1034,30 @@ export default function ExpensesScreen() {
                                                 </>
                                             ) : null}
                                         </View>
+
+                                        {/* Original SMS Record (if captured from SMS) */}
+                                        {(selectedExpense.meta?.rawSmsBody || selectedExpense.meta?.messageBodySnippet) && (
+                                            <View style={[styles.smsRecordBox, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
+                                                <View style={styles.smsRecordHeader}>
+                                                    <Text style={[styles.smsRecordLabel, { color: theme.colors.primary }]}>
+                                                        📩 ORIGINAL SMS {selectedExpense.meta?.sender ? `• ${selectedExpense.meta.sender}` : ""}
+                                                    </Text>
+                                                    {selectedExpense.meta?.smsTimestamp ? (
+                                                        <Text style={[styles.smsRecordTime, { color: theme.colors.muted }]}>
+                                                            {new Date(selectedExpense.meta.smsTimestamp).toLocaleString([], {
+                                                                month: "short",
+                                                                day: "numeric",
+                                                                hour: "2-digit",
+                                                                minute: "2-digit",
+                                                            })}
+                                                        </Text>
+                                                    ) : null}
+                                                </View>
+                                                <Text style={[styles.smsRecordBody, { color: theme.colors.textSecondary }]} selectable>
+                                                    {selectedExpense.meta?.rawSmsBody || selectedExpense.meta?.messageBodySnippet}
+                                                </Text>
+                                            </View>
+                                        )}
 
                                         {/* Tags */}
                                         {(selectedExpense.tags || []).length > 0 && (
@@ -1510,6 +1601,68 @@ const styles = StyleSheet.create({
     detailVal: {
         fontSize: 13,
         fontWeight: "700",
+        flexShrink: 1,
+        textAlign: "right",
+        marginLeft: 12,
+    },
+    inlineSearchWrap: {
+        paddingHorizontal: 16,
+        marginBottom: 8,
+        gap: 8,
+    },
+    inlineSearchBox: {
+        flexDirection: "row",
+        alignItems: "center",
+        borderRadius: 12,
+        borderWidth: 1,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        gap: 8,
+    },
+    inlineSearchInput: {
+        flex: 1,
+        fontSize: 14,
+        padding: 0,
+    },
+    quickChipRow: {
+        gap: 8,
+    },
+    quickChip: {
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 999,
+        borderWidth: 1,
+    },
+    quickChipText: {
+        fontSize: 12,
+        fontWeight: "700",
+    },
+    smsRecordBox: {
+        borderRadius: 14,
+        borderWidth: 1,
+        padding: 12,
+        marginBottom: 14,
+    },
+    smsRecordHeader: {
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 6,
+        gap: 8,
+    },
+    smsRecordLabel: {
+        fontSize: 10,
+        fontWeight: "800",
+        letterSpacing: 0.5,
+        flexShrink: 1,
+    },
+    smsRecordTime: {
+        fontSize: 11,
+        fontWeight: "500",
+    },
+    smsRecordBody: {
+        fontSize: 12,
+        lineHeight: 18,
     },
     tagWrap: {
         flexDirection: "row",

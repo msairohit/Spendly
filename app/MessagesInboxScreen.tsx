@@ -23,7 +23,8 @@ import AppHeader from "./components/AppHeader";
 import { IconCheck, IconClose, IconMessage, IconRefresh } from "./components/Icons";
 import { useTheme } from "./theme";
 import { extractDateTimeFromMessage } from "./utils/dateParser";
-import { classifySmS, guessTransactionMeta } from "./utils/smsClassifier";
+import { setPendingPrefill } from "./utils/prefillStore";
+import { classifySmS, extractMerchantName, guessTransactionMeta } from "./utils/smsClassifier";
 import { identifyTransactionType } from "./utils/transactionType";
 
 type SmsItem = {
@@ -93,7 +94,7 @@ export default function MessagesInboxScreen() {
     useEffect(() => {
         (async () => {
             await reloadIgnored();
-            setLoading(false);
+            if (Platform.OS !== "android") setLoading(false);
         })();
     }, [reloadIgnored]);
 
@@ -137,6 +138,7 @@ export default function MessagesInboxScreen() {
 
         if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
             Alert.alert("Permission denied", "Cannot read SMS without permission.");
+            setLoading(false);
             return;
         }
 
@@ -186,7 +188,7 @@ export default function MessagesInboxScreen() {
     }, []);
 
     const parsed = useMemo(() => {
-        return smsList.map((s) => ({ sms: s, parsed: parseMessageToExpense({ text: s.body, receivedAt: new Date(s.date) }) }));
+        return smsList.map((s) => ({ sms: s, parsed: parseMessageToExpense({ text: s.body, sender: s.address, receivedAt: new Date(s.date) }) }));
     }, [smsList]);
 
     async function addExpenseFromSms(sms: SmsItem, p: ParsedExpense | null) {
@@ -196,16 +198,22 @@ export default function MessagesInboxScreen() {
             const userKey = encodeURIComponent(user.email);
             const expensesRef = collection(doc(db, "users", userKey), "expenses");
             const finalDate = p?.date ? p.date : extractDateTimeFromMessage(sms.body, sms.date);
+            const smsTimestamp = new Date(sms.date || Date.now()).toISOString();
             const payload: any = {
                 date: (finalDate instanceof Date ? finalDate : new Date(finalDate)).toISOString(),
                 amount: p?.amount ?? 0,
                 type: p?.type ?? "debit",
-                description: p?.description ?? `${sms.address}: ${sms.body.slice(0, 180)}`,
+                description: p?.description ?? extractMerchantName(sms.body, sms.address),
                 category: p?.category ?? "Other",
                 paymentMethod: p?.paymentMethod ?? null,
                 tags: p?.tags ?? [],
                 createdAt: serverTimestamp(),
-                meta: { fromMessageId: sms._id, messageBodySnippet: sms.body.slice(0, 120) },
+                meta: {
+                    fromMessageId: sms._id,
+                    sender: sms.address,
+                    rawSmsBody: sms.body,
+                    smsTimestamp,
+                },
             };
             await addDoc(expensesRef, payload);
             await markSmsIgnoredLocally(sms);
@@ -220,11 +228,12 @@ export default function MessagesInboxScreen() {
 
     async function openAddDetailed(sms: SmsItem, p: ParsedExpense | null) {
         const finalDate = p?.date ? p.date : extractDateTimeFromMessage(sms.body, sms.date);
+        const smsTimestamp = new Date(sms.date || Date.now()).toISOString();
         const prefill = {
             amount: p?.amount ?? 0,
             type: p?.type ?? "debit",
             date: (finalDate instanceof Date ? finalDate : new Date(finalDate)).toISOString(),
-            description: p?.description ?? `${sms.address}: ${sms.body.slice(0, 180)}`,
+            description: p?.description ?? extractMerchantName(sms.body, sms.address),
             category: p?.category,
             paymentMethod: p?.paymentMethod,
             source: "sms",
@@ -232,13 +241,17 @@ export default function MessagesInboxScreen() {
             smsDate: sms.date,
             smsAddress: sms.address,
             tags: p?.tags ?? [],
+            meta: {
+                fromMessageId: sms._id,
+                sender: sms.address,
+                rawSmsBody: sms.body,
+                smsTimestamp,
+            },
         };
 
-        await markSmsIgnoredLocally(sms);
-
         try {
-            const encoded = encodeURIComponent(JSON.stringify(prefill));
-            router.push(`/AddExpenseScreen?prefill=${encoded}` as any);
+            const prefillId = setPendingPrefill(prefill);
+            router.push(`/AddExpenseScreen?prefillId=${prefillId}` as any);
             return;
         } catch (e) {
             try {
@@ -403,14 +416,14 @@ export default function MessagesInboxScreen() {
     );
 }
 
-function parseMessageToExpense(m: { text: string; receivedAt: Date }): ParsedExpense | null {
+function parseMessageToExpense(m: { text: string; sender?: string; receivedAt: Date }): ParsedExpense | null {
     const txt = m.text || "";
     const classification = classifySmS(txt);
     if (!classification.isTransaction || classification.amount <= 0) return null;
 
     const date = extractDateTimeFromMessage(txt, m.receivedAt);
     const type = identifyTransactionType(txt);
-    const description = txt.slice(0, 220).replace(/\s+/g, " ").trim();
+    const description = extractMerchantName(txt, m.sender);
     const meta = guessTransactionMeta(txt);
 
     return {

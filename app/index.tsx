@@ -71,23 +71,44 @@ export default function Index() {
         })();
     }, []);
 
-    // Financial calculations for current month
-    const { monthDebits, monthCredits, netMonth, recentExpenses, budgetPercent } = useMemo(() => {
+    // Financial calculations for current month + Month-over-Month Insights
+    const { monthDebits, monthCredits, netMonth, recentExpenses, budgetPercent, insights } = useMemo(() => {
         const now = new Date();
         const currentYear = now.getFullYear();
         const currentMonth = now.getMonth();
+        const prevMonthDate = new Date(currentYear, currentMonth - 1, 1);
+        const prevYear = prevMonthDate.getFullYear();
+        const prevMonth = prevMonthDate.getMonth();
 
         let debits = 0;
         let credits = 0;
+        let prevDebits = 0;
+        const categoryTotals = new Map<string, number>();
+        const merchantTotals = new Map<string, { amount: number; count: number }>();
 
         expenses.forEach((e) => {
             const expDate = e.date instanceof Date ? e.date : new Date(e.date);
-            if (expDate.getFullYear() === currentYear && expDate.getMonth() === currentMonth) {
+            const y = expDate.getFullYear();
+            const m = expDate.getMonth();
+
+            if (y === currentYear && m === currentMonth) {
                 if (e.type === "credit") {
                     credits += e.amount;
                 } else {
                     debits += e.amount;
+                    const cat = e.category || "Other";
+                    categoryTotals.set(cat, (categoryTotals.get(cat) || 0) + e.amount);
+
+                    const merch = (e.description || "").trim();
+                    if (merch) {
+                        const cur = merchantTotals.get(merch) || { amount: 0, count: 0 };
+                        cur.amount += e.amount;
+                        cur.count += 1;
+                        merchantTotals.set(merch, cur);
+                    }
                 }
+            } else if (y === prevYear && m === prevMonth && e.type !== "credit") {
+                prevDebits += e.amount;
             }
         });
 
@@ -95,12 +116,39 @@ export default function Index() {
         const pct = monthlyLimit > 0 ? Math.min(100, Math.round((debits / monthlyLimit) * 100)) : 0;
         const recent = expenses.slice(0, 5);
 
+        // Compute Month-over-Month insights
+        let momLine = "Add expenses to unlock month-over-month comparisons.";
+        let momDirection: "up" | "down" | "flat" = "flat";
+        if (prevDebits > 0 && debits > 0) {
+            const diffPct = Math.round(((debits - prevDebits) / prevDebits) * 100);
+            if (diffPct < 0) {
+                momDirection = "down";
+                momLine = `You spent ${Math.abs(diffPct)}% less than last month (₹${formatIndianCurrency(prevDebits, 0)}).`;
+            } else if (diffPct > 0) {
+                momDirection = "up";
+                momLine = `Spending is up ${diffPct}% compared to last month (₹${formatIndianCurrency(prevDebits, 0)}).`;
+            } else {
+                momLine = `Spending matches last month's total (₹${formatIndianCurrency(prevDebits, 0)}).`;
+            }
+        } else if (debits > 0 && prevDebits === 0) {
+            momLine = `₹${formatIndianCurrency(debits, 0)} spent so far this month.`;
+        }
+
+        const topCategory = Array.from(categoryTotals.entries()).sort((a, b) => b[1] - a[1])[0];
+        const topMerchant = Array.from(merchantTotals.entries()).sort((a, b) => b[1].amount - a[1].amount)[0];
+
         return {
             monthDebits: debits,
             monthCredits: credits,
             netMonth: net,
             recentExpenses: recent,
             budgetPercent: pct,
+            insights: {
+                momLine,
+                momDirection,
+                topCategory: topCategory ? { name: topCategory[0], amount: topCategory[1] } : null,
+                topMerchant: topMerchant ? { name: topMerchant[0], amount: topMerchant[1].amount, count: topMerchant[1].count } : null,
+            },
         };
     }, [expenses, monthlyLimit]);
 
@@ -359,6 +407,32 @@ export default function Index() {
                                 <Text style={[styles.gridCardTitle, { color: theme.colors.text }]}>Categories</Text>
                                 <Text style={[styles.gridCardSub, { color: theme.colors.muted }]}>Tags & insights</Text>
                             </TouchableOpacity>
+
+                            {/* Recurring Bills & Subscriptions */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                onPress={() => router.push("/SubscriptionsScreen" as any)}
+                                style={[styles.gridCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
+                            >
+                                <View style={[styles.gridIconWrap, { backgroundColor: "rgba(244, 63, 94, 0.12)" }]}>
+                                    <Text style={{ fontSize: 20 }}>🗓️</Text>
+                                </View>
+                                <Text style={[styles.gridCardTitle, { color: theme.colors.text }]}>Recurring Bills</Text>
+                                <Text style={[styles.gridCardSub, { color: theme.colors.muted }]}>Subscriptions & EMIs</Text>
+                            </TouchableOpacity>
+
+                            {/* Analytics Dashboard */}
+                            <TouchableOpacity
+                                activeOpacity={0.8}
+                                onPress={() => router.push("/AnalyticsScreen")}
+                                style={[styles.gridCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}
+                            >
+                                <View style={[styles.gridIconWrap, { backgroundColor: "rgba(139, 92, 246, 0.12)" }]}>
+                                    <Text style={{ fontSize: 20 }}>📊</Text>
+                                </View>
+                                <Text style={[styles.gridCardTitle, { color: theme.colors.text }]}>Analytics</Text>
+                                <Text style={[styles.gridCardSub, { color: theme.colors.muted }]}>Charts & CSV export</Text>
+                            </TouchableOpacity>
                         </View>
 
                         {/* Recent Transactions List */}
@@ -432,14 +506,28 @@ export default function Index() {
                             </View>
                         )}
 
-                        {/* Daily Intention Tip Card */}
-                        <View style={[styles.tipCard, { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder }]}>
-                            <Text style={styles.tipEmoji}>💡</Text>
-                            <View style={{ flex: 1 }}>
-                                <Text style={[styles.tipTitle, { color: theme.colors.text }]}>Smart Spending Tip</Text>
-                                <Text style={[styles.tipText, { color: theme.colors.muted }]}>
-                                    Tagging your entries as "can reduce" or "single time" helps identify where you can save up to 20% each month.
+                        {/* Month-over-Month Smart Insights Card */}
+                        <View style={[styles.tipCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                            <View style={[styles.insightIconWrap, { backgroundColor: theme.colors.primaryGlow }]}>
+                                <Text style={{ fontSize: 20 }}>
+                                    {insights.momDirection === "down" ? "📉" : insights.momDirection === "up" ? "📈" : "💡"}
                                 </Text>
+                            </View>
+                            <View style={{ flex: 1, gap: 4 }}>
+                                <Text style={[styles.tipTitle, { color: theme.colors.text }]}>Smart Monthly Insights</Text>
+                                <Text style={[styles.tipText, { color: theme.colors.textSecondary }]}>
+                                    {insights.momLine}
+                                </Text>
+                                {insights.topCategory ? (
+                                    <Text style={[styles.tipText, { color: theme.colors.muted }]}>
+                                        • Top category: {insights.topCategory.name} (₹{formatIndianCurrency(insights.topCategory.amount, 0)})
+                                    </Text>
+                                ) : null}
+                                {insights.topMerchant ? (
+                                    <Text style={[styles.tipText, { color: theme.colors.muted }]} numberOfLines={1}>
+                                        • Top payee: {insights.topMerchant.name} (₹{formatIndianCurrency(insights.topMerchant.amount, 0)} • {insights.topMerchant.count}x)
+                                    </Text>
+                                ) : null}
                             </View>
                         </View>
                     </>
@@ -799,6 +887,13 @@ const styles = StyleSheet.create({
     },
     tipEmoji: {
         fontSize: 24,
+    },
+    insightIconWrap: {
+        width: 40,
+        height: 40,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
     },
     tipTitle: {
         fontSize: 13,

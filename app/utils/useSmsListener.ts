@@ -14,7 +14,7 @@ import { useEffect, useRef } from "react";
 import { NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from "react-native";
 import { db } from "../firebase";
 import { extractDateTimeFromMessage } from "./dateParser";
-import { classifySmS, guessTransactionMeta } from "./smsClassifier";
+import { classifySmS, extractMerchantName, guessTransactionMeta } from "./smsClassifier";
 import { identifyTransactionType } from "./transactionType";
 
 export type IncomingTransaction = {
@@ -119,17 +119,23 @@ export function useSmsListener(
                         const fallbackDate = extractDateTimeFromMessage(item.body, new Date());
                         const itemDate = item.date ? item.date : fallbackDate.toISOString();
                         const meta = guessTransactionMeta(item.body);
+                        const merchant = extractMerchantName(item.body, item.sender);
 
                         await addDoc(expensesRef, {
                             date: itemDate,
                             amount: item.amount,
                             type: item.type,
-                            description: `${item.sender}: ${item.body.slice(0, 160)}`,
+                            description: merchant,
                             category: meta.category,
                             paymentMethod: meta.paymentMethod,
                             tags: meta.tags,
                             createdAt: serverTimestamp(),
-                            meta: { fromBackgroundNotification: true, sender: item.sender },
+                            meta: {
+                                fromBackgroundNotification: true,
+                                sender: item.sender,
+                                rawSmsBody: item.body,
+                                smsTimestamp: itemDate,
+                            },
                         });
 
                         // Mark as ignored so it doesn't show in Messages screen

@@ -42,12 +42,10 @@ export default function AnalyticsScreen() {
     }, [expenses, activeType]);
 
     // Derived metrics
-    const now = new Date();
-    const since = new Date(now.getTime() - daysRange * 24 * 3600 * 1000);
-
     const filtered = useMemo(() => {
+        const since = new Date(Date.now() - daysRange * 24 * 3600 * 1000);
         return typedExpenses.filter((e) => e.date >= since);
-    }, [typedExpenses, since]);
+    }, [typedExpenses, daysRange]);
 
     const totalAllTime = useMemo(() => typedExpenses.reduce((s, e) => s + e.amount, 0), [typedExpenses]);
     const totalRange = useMemo(() => filtered.reduce((s, e) => s + e.amount, 0), [filtered]);
@@ -55,6 +53,7 @@ export default function AnalyticsScreen() {
 
     const monthlySeries = useMemo(() => {
         // last 12 months totals
+        const now = new Date();
         const map = new Map<string, number>();
         for (let i = 11; i >= 0; i--) {
             const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
@@ -81,6 +80,7 @@ export default function AnalyticsScreen() {
 
     const sparkline = useMemo(() => {
         // last N days small bars
+        const now = new Date();
         const map = new Map<string, number>();
         for (let i = daysRange - 1; i >= 0; i--) {
             const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
