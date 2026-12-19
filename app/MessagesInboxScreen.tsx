@@ -11,6 +11,7 @@ import {
     PermissionsAndroid,
     Platform,
     StyleSheet,
+    Switch,
     Text,
     TouchableOpacity,
     View,
@@ -53,7 +54,31 @@ export default function MessagesInboxScreen() {
     const [smsList, setSmsList] = useState<SmsItem[]>([]);
     const [ignored, setIgnored] = useState<Record<string, boolean>>({});
     const [workingId, setWorkingId] = useState<string | null>(null);
+    const [bgListening, setBgListening] = useState(true);
     const nav: any = useNavigation();
+
+    // Load Background SMS Alerts toggle state from native SharedPreferences
+    useEffect(() => {
+        if (Platform.OS !== "android") return;
+        const { SmsListener } = NativeModules;
+        if (typeof SmsListener?.getBackgroundListeningEnabled !== "function") return;
+        SmsListener.getBackgroundListeningEnabled()
+            .then((enabled: boolean) => setBgListening(Boolean(enabled)))
+            .catch(() => {});
+    }, []);
+
+    async function toggleBgListening(nextValue: boolean) {
+        setBgListening(nextValue);
+        const { SmsListener } = NativeModules;
+        if (typeof SmsListener?.setBackgroundListeningEnabled !== "function") return;
+        try {
+            await SmsListener.setBackgroundListeningEnabled(nextValue);
+        } catch (err) {
+            console.warn("Failed to update background SMS listening setting", err);
+            setBgListening(!nextValue);
+            Alert.alert("Error", "Could not update background SMS setting.");
+        }
+    }
 
     // Reload ignored messages from AsyncStorage + native background SharedPreferences
     const reloadIgnored = useCallback(async () => {
@@ -304,6 +329,25 @@ export default function MessagesInboxScreen() {
                 }
             />
 
+            {Platform.OS === "android" && (
+                <View style={[styles.toggleCard, { backgroundColor: theme.colors.card, borderColor: theme.colors.cardBorder }]}>
+                    <View style={{ flex: 1, paddingRight: 12 }}>
+                        <Text style={[styles.toggleTitle, { color: theme.colors.text }]}>Background SMS Alerts</Text>
+                        <Text style={[styles.toggleSub, { color: theme.colors.muted }]}>
+                            {bgListening
+                                ? "Showing transaction notifications when app is closed"
+                                : "Paused — in-app detection & inbox scan still work"}
+                        </Text>
+                    </View>
+                    <Switch
+                        value={bgListening}
+                        onValueChange={toggleBgListening}
+                        trackColor={{ false: theme.colors.cardBorder, true: theme.colors.primary + "80" }}
+                        thumbColor={bgListening ? theme.colors.primary : theme.colors.muted}
+                    />
+                </View>
+            )}
+
             {Platform.OS !== "android" && (
                 <View style={[styles.noticeCard, { backgroundColor: theme.colors.primaryGlow, borderColor: theme.colors.primary }]}>
                     <Text style={[styles.noticeText, { color: theme.colors.text }]}>
@@ -452,6 +496,25 @@ const styles = StyleSheet.create({
         borderWidth: 1,
         alignItems: "center",
         justifyContent: "center",
+    },
+    toggleCard: {
+        flexDirection: "row",
+        alignItems: "center",
+        marginHorizontal: 16,
+        marginTop: 12,
+        marginBottom: 4,
+        paddingHorizontal: 14,
+        paddingVertical: 12,
+        borderRadius: 16,
+        borderWidth: 1,
+    },
+    toggleTitle: {
+        fontSize: 14,
+        fontWeight: "700",
+    },
+    toggleSub: {
+        fontSize: 12,
+        marginTop: 2,
     },
     noticeCard: {
         marginHorizontal: 16,

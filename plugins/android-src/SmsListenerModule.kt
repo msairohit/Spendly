@@ -145,6 +145,27 @@ class SmsListenerModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun getBackgroundListeningEnabled(promise: Promise) {
+        try {
+            val prefs = reactContext.getSharedPreferences(NotificationActionReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+            promise.resolve(prefs.getBoolean(NotificationActionReceiver.KEY_BG_LISTENING_ENABLED, true))
+        } catch (e: Exception) {
+            promise.reject("ERR_BG_LISTENING_GET", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun setBackgroundListeningEnabled(enabled: Boolean, promise: Promise) {
+        try {
+            val prefs = reactContext.getSharedPreferences(NotificationActionReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(NotificationActionReceiver.KEY_BG_LISTENING_ENABLED, enabled).apply()
+            promise.resolve(enabled)
+        } catch (e: Exception) {
+            promise.reject("ERR_BG_LISTENING_SET", e.message, e)
+        }
+    }
+
+    @ReactMethod
     fun addListener(eventName: String) {
         // Required for RN built-in Event Emitter Calls
     }

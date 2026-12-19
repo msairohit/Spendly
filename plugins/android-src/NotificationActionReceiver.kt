@@ -19,6 +19,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val KEY_PENDING_ADDS = "pending_auto_adds_v1"
         const val KEY_PENDING_DETAILS = "pending_details_v1"
         const val KEY_IGNORED_IDS = "messages_ignored_v1"
+        const val KEY_BG_LISTENING_ENABLED = "bg_sms_listening_enabled"
         private const val TAG = "NotificationAction"
     }
 

@@ -74,6 +74,13 @@ class SmsReceiver : BroadcastReceiver() {
             return
         }
 
+        // Respect user's Background SMS Alerts toggle (defaults to true)
+        val prefs = context.getSharedPreferences(NotificationActionReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(NotificationActionReceiver.KEY_BG_LISTENING_ENABLED, true)) {
+            Log.d(TAG, "Background SMS notifications disabled by user")
+            return
+        }
+
         // 5. App is in background or closed: Show high-priority Heads-Up System Notification
         showTransactionNotification(context, amount, type, sender, body, msgId, timestamp, isoDate)
     }
